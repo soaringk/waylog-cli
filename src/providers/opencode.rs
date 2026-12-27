@@ -78,19 +78,35 @@ impl OpenCodeProvider {
             })
     }
 
-    fn session_ids_for_project(&self, project_path: &Path) -> Result<Vec<String>> {
+    fn session_ids(&self, project_path: Option<&Path>) -> Result<Vec<String>> {
+        if !self.database_path()?.is_file() {
+            return Ok(Vec::new());
+        }
         let connection = self.connection()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id FROM session WHERE directory = ?1 ORDER BY time_updated DESC, id DESC",
-            )
-            .map_err(sqlite_error)?;
-        let rows = statement
-            .query_map([project_path.to_string_lossy().as_ref()], |row| row.get(0))
-            .map_err(sqlite_error)?;
-
-        rows.collect::<std::result::Result<Vec<String>, _>>()
-            .map_err(sqlite_error)
+        match project_path {
+            Some(project_path) => {
+                let mut statement = connection
+                    .prepare(
+                        "SELECT id FROM session WHERE directory = ?1 ORDER BY time_updated DESC, id DESC",
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = statement
+                    .query_map([project_path.to_string_lossy().as_ref()], |row| row.get(0))
+                    .map_err(sqlite_error)?;
+                rows.collect::<std::result::Result<Vec<String>, _>>()
+                    .map_err(sqlite_error)
+            }
+            None => {
+                let mut statement = connection
+                    .prepare("SELECT id FROM session ORDER BY time_updated DESC, id DESC")
+                    .map_err(sqlite_error)?;
+                let rows = statement
+                    .query_map([], |row| row.get(0))
+                    .map_err(sqlite_error)?;
+                rows.collect::<std::result::Result<Vec<String>, _>>()
+                    .map_err(sqlite_error)
+            }
+        }
     }
 
     fn parse_message(
@@ -397,6 +413,16 @@ impl Provider for OpenCodeProvider {
             .and_then(|extension| extension.to_str())
             != Some("db")
         {
+            if source_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("session")
+                && session_id.is_some_and(|id| {
+                    Self::session_id_from_path(source_path).is_ok_and(|path_id| path_id != id)
+                })
+            {
+                return Ok(Vec::new());
+            }
             let session = self.parse_session(source_path).await;
             if session
                 .as_ref()
@@ -440,7 +466,14 @@ impl Provider for OpenCodeProvider {
     }
 
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
-        self.session_ids_for_project(project_path)?
+        self.session_ids(Some(project_path))?
+            .into_iter()
+            .map(|session_id| self.session_path(&session_id))
+            .collect()
+    }
+
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        self.session_ids(None)?
             .into_iter()
             .map(|session_id| self.session_path(&session_id))
             .collect()
@@ -789,5 +822,55 @@ mod tests {
             .await
             .is_err());
         assert!(!database.exists());
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_sessions_across_projects_in_newest_first_order() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_a = temp_dir.path().join("project-a");
+        create_fixture(temp_dir.path(), &project_a);
+        let connection = Connection::open(temp_dir.path().join("opencode.db")).unwrap();
+        connection
+            .execute(
+                "INSERT INTO session VALUES ('ses_newer','/project-b',1700000000000,1700000005000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session VALUES ('ses_corrupt','/project-c',1700000000000,1700000001000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message VALUES ('msg_corrupt','ses_corrupt',1700000000000,'not json')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let provider = OpenCodeProvider::with_data_dir(temp_dir.path().to_path_buf());
+        let all = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(
+            all,
+            vec![
+                temp_dir.path().join("ses_newer.session"),
+                temp_dir.path().join("ses_test.session"),
+                temp_dir.path().join("ses_corrupt.session"),
+            ]
+        );
+        // Filtering a non-matching virtual .session path skips reading corrupt rows.
+        assert!(provider
+            .parse_sessions(
+                &temp_dir.path().join("ses_corrupt.session"),
+                Some("ses_test")
+            )
+            .await
+            .unwrap()
+            .is_empty());
+
+        let missing = OpenCodeProvider::with_data_dir(temp_dir.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
 }

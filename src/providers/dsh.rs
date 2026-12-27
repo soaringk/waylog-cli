@@ -7,10 +7,27 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-pub struct DshProvider;
+pub struct DshProvider {
+    data_dir: Option<PathBuf>,
+}
+
 impl DshProvider {
     pub fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    #[cfg(test)]
+    fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+        }
+    }
+
+    fn data_dir(&self) -> Result<PathBuf> {
+        if let Some(data_dir) = &self.data_dir {
+            return Ok(data_dir.clone());
+        }
+        Ok(crate::utils::path::home_dir()?.join(".dsh/sessions"))
     }
 }
 fn generation(name: &str) -> Option<u64> {
@@ -134,7 +151,7 @@ impl Provider for DshProvider {
         "dsh"
     }
     fn has_history(&self) -> bool {
-        crate::utils::path::home_dir().is_ok_and(|h| h.join(".dsh/sessions").is_dir())
+        self.data_dir().is_ok_and(|dir| dir.is_dir())
     }
     async fn parse_session(&self, path: &Path) -> Result<ChatSession> {
         let events = read_events(path)?;
@@ -278,11 +295,13 @@ impl Provider for DshProvider {
         selected_generations(paths)
     }
     async fn get_all_sessions(&self, project: &Path) -> Result<Vec<PathBuf>> {
-        let root = crate::utils::path::home_dir()?.join(".dsh/sessions");
-        discover(&root, project).await
+        discover(&self.data_dir()?, Some(project)).await
+    }
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        discover(&self.data_dir()?, None).await
     }
 }
-async fn discover(root: &Path, project: &Path) -> Result<Vec<PathBuf>> {
+async fn discover(root: &Path, project: Option<&Path>) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Ok(Vec::new());
     }
@@ -303,7 +322,8 @@ async fn discover(root: &Path, project: &Path) -> Result<Vec<PathBuf>> {
                 continue;
             }
         };
-        if header["origin"] == "subagent" || header["cwd"].as_str().map(Path::new) != Some(project)
+        if header["origin"] == "subagent"
+            || project.is_some_and(|project| header["cwd"].as_str().map(Path::new) != Some(project))
         {
             continue;
         }
@@ -363,7 +383,9 @@ mod tests {
         assert_eq!(s.messages[2].content, "answer  ");
         assert_eq!(s.messages[2].metadata.model.as_deref(), Some("deepseek/v4"));
         assert_eq!(
-            discover(dir.path(), Path::new("/project")).await.unwrap(),
+            discover(dir.path(), Some(Path::new("/project")))
+                .await
+                .unwrap(),
             vec![path]
         );
     }
@@ -417,11 +439,57 @@ mod tests {
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join("session.jsonl"), text).unwrap();
         }
-        let selected = discover(dir.path(), Path::new("/project")).await.unwrap();
+        let selected = discover(dir.path(), Some(Path::new("/project")))
+            .await
+            .unwrap();
         assert_eq!(
             selected,
             vec![dir.path().join("bucket/valid/session.jsonl")]
         );
+    }
+    #[tokio::test]
+    async fn discovers_all_local_generations_across_projects_excluding_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_a = dir.path().join("bucket-a/sess-a");
+        let sess_b = dir.path().join("bucket-b/sess-b");
+        let sub = dir.path().join("bucket-b/child");
+        let broken = dir.path().join("bucket-b/broken");
+        for path in [&sess_a, &sess_b, &sub, &broken] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            sess_a.join("session.jsonl"),
+            json!({"type":"session","id":"a-old","cwd":"/project-a"}).to_string(),
+        )
+        .unwrap();
+        let chosen_a = sess_a.join("session.v2.jsonl");
+        std::fs::write(
+            &chosen_a,
+            json!({"type":"session","id":"a","cwd":"/project-a"}).to_string(),
+        )
+        .unwrap();
+        let chosen_b = sess_b.join("session.jsonl");
+        std::fs::write(
+            &chosen_b,
+            json!({"type":"session","id":"b","cwd":"/project-b"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sub.join("session.jsonl"),
+            json!({"type":"session","id":"child","cwd":"/project-b","origin":"subagent"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(broken.join("session.jsonl"), "not-json").unwrap();
+
+        let provider = DshProvider::with_data_dir(dir.path().to_path_buf());
+        let sessions = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains(&chosen_a));
+        assert!(sessions.contains(&chosen_b));
+
+        let missing = DshProvider::with_data_dir(dir.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
     #[test]
     fn canonical_generation_names() {

@@ -5,7 +5,8 @@
 - Never mutate provider-owned history; database-backed providers must use read-only connections.
 - Project-scoped providers must limit discovery to the requested project; application-wide providers must declare global scope and be scanned once per pull.
 - `--recursive` broadens lookup to visible descendant projects without changing the output root; `--hidden` is required to traverse hidden descendants, and `.waylog` output trees are always skipped.
-- `--source` bypasses local session discovery, lets the provider select current native artifacts below the supplied directory, fails when it finds none, and rebuilds supplied sessions even when their message count is unchanged.
+- `--all` discovers all local sessions across all projects directly from each provider's native data store, preserving each provider's subagent, auxiliary-file, and generation filtering while skipping filesystem walking.
+- `--source` bypasses local session discovery, lets the provider select current native artifacts below the supplied directory, fails when it finds none, and uses the same incremental content comparison as local pulls (`--force` rewrites unchanged exports).
 - A native artifact may contain multiple independent sessions. Batch import expands all of them; explicit session selection exports only the matching ID and fails when absent.
 - Discovery searches the provider's complete history scope; storage date partitions describe session creation, not recent activity.
 - Session identity comes from native metadata or an identity-bearing native storage path. For replayed histories, use the recording's own first session metadata; embedded ancestor history must not redirect an export.

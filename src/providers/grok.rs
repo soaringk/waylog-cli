@@ -5,10 +5,27 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub struct GrokProvider;
+pub struct GrokProvider {
+    data_dir: Option<PathBuf>,
+}
+
 impl GrokProvider {
     pub fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    #[cfg(test)]
+    fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+        }
+    }
+
+    fn data_dir(&self) -> Result<PathBuf> {
+        if let Some(data_dir) = &self.data_dir {
+            return Ok(data_dir.clone());
+        }
+        Ok(crate::utils::path::home_dir()?.join(".grok/sessions"))
     }
 }
 fn params(event: &Value) -> &Value {
@@ -71,7 +88,7 @@ impl Provider for GrokProvider {
         "grok"
     }
     fn has_history(&self) -> bool {
-        crate::utils::path::home_dir().is_ok_and(|h| h.join(".grok/sessions").is_dir())
+        self.data_dir().is_ok_and(|dir| dir.is_dir())
     }
     async fn parse_session(&self, path: &Path) -> Result<ChatSession> {
         let summary: Value =
@@ -221,47 +238,54 @@ impl Provider for GrokProvider {
             .collect())
     }
     async fn get_all_sessions(&self, project: &Path) -> Result<Vec<PathBuf>> {
-        let root = crate::utils::path::home_dir()?.join(".grok/sessions");
-        if !root.is_dir() {
-            return Ok(Vec::new());
+        discover(&self.data_dir()?, Some(project)).await
+    }
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        discover(&self.data_dir()?, None).await
+    }
+}
+async fn discover(root: &Path, project: Option<&Path>) -> Result<Vec<PathBuf>> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(3).max_depth(3) {
+        let entry = entry.map_err(|e| WaylogError::Io(std::io::Error::other(e)))?;
+        if !entry.file_type().is_file() || entry.file_name() != "updates.jsonl" {
+            continue;
         }
-        let mut paths = Vec::new();
-        for entry in walkdir::WalkDir::new(root).min_depth(3).max_depth(3) {
-            let entry = entry.map_err(|e| WaylogError::Io(std::io::Error::other(e)))?;
-            if !entry.file_type().is_file() || entry.file_name() != "updates.jsonl" {
-                continue;
-            }
-            let summary: Value =
-                match tokio::fs::read(entry.path().with_file_name("summary.json")).await {
-                    Ok(bytes) => match serde_json::from_slice(&bytes) {
-                        Ok(summary) => summary,
-                        Err(error) => {
-                            tracing::warn!(%error,"Skipping malformed Grok discovery summary");
-                            continue;
-                        }
-                    },
+        let summary: Value =
+            match tokio::fs::read(entry.path().with_file_name("summary.json")).await {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(summary) => summary,
                     Err(error) => {
-                        tracing::warn!(%error,"Skipping unreadable Grok discovery summary");
+                        tracing::warn!(%error, "Skipping malformed Grok discovery summary");
                         continue;
                     }
-                };
-            if summary["info"]["cwd"].as_str().map(Path::new) == Some(project)
-                && !summary["session_kind"]
-                    .as_str()
-                    .is_some_and(|k| k.starts_with("subagent"))
-            {
-                paths.push((
-                    entry
-                        .metadata()
-                        .map_err(|e| WaylogError::Io(std::io::Error::other(e)))?
-                        .modified()?,
-                    entry.path().to_path_buf(),
-                ));
-            }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "Skipping unreadable Grok discovery summary");
+                    continue;
+                }
+            };
+        let matches_project = project
+            .is_none_or(|project| summary["info"]["cwd"].as_str().map(Path::new) == Some(project));
+        if matches_project
+            && !summary["session_kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("subagent"))
+        {
+            paths.push((
+                entry
+                    .metadata()
+                    .map_err(|e| WaylogError::Io(std::io::Error::other(e)))?
+                    .modified()?,
+                entry.path().to_path_buf(),
+            ));
         }
-        paths.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-        Ok(paths.into_iter().map(|(_, p)| p).collect())
     }
+    paths.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    Ok(paths.into_iter().map(|(_, p)| p).collect())
 }
 #[cfg(test)]
 mod tests {
@@ -418,5 +442,51 @@ mod tests {
         assert_eq!(s.session_id, "session");
         assert!(s.messages.is_empty());
         assert!(s.started_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_sessions_across_projects_excluding_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess_a = dir.path().join("bucket-a/sess-a");
+        let sess_b = dir.path().join("bucket-b/sess-b");
+        let subagent = dir.path().join("bucket-b/subagent");
+        let malformed = dir.path().join("bucket-b/malformed");
+        for path in [&sess_a, &sess_b, &subagent, &malformed] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("updates.jsonl"), "").unwrap();
+        }
+        std::fs::write(
+            sess_a.join("summary.json"),
+            json!({"info":{"id":"a","cwd":"/project-a"}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sess_b.join("summary.json"),
+            json!({"info":{"id":"b","cwd":"/project-b"}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            subagent.join("summary.json"),
+            json!({"info":{"id":"sub","cwd":"/project-b"},"session_kind":"subagent_task"})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(malformed.join("summary.json"), "{invalid").unwrap();
+        std::fs::write(sess_a.join("chat_history.jsonl"), "").unwrap();
+
+        let provider = GrokProvider::with_data_dir(dir.path().to_path_buf());
+        let project_a_sessions = provider
+            .get_all_sessions(Path::new("/project-a"))
+            .await
+            .unwrap();
+        assert_eq!(project_a_sessions, vec![sess_a.join("updates.jsonl")]);
+
+        let all_sessions = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(all_sessions.len(), 2);
+        assert!(all_sessions.contains(&sess_a.join("updates.jsonl")));
+        assert!(all_sessions.contains(&sess_b.join("updates.jsonl")));
+
+        let missing = GrokProvider::with_data_dir(dir.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
 }

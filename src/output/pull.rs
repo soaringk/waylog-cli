@@ -8,10 +8,13 @@ impl Output {
     pub fn pull_start(
         &mut self,
         project_path: &std::path::Path,
+        all: bool,
         recursive: bool,
         hidden: bool,
     ) -> io::Result<()> {
-        let message = if recursive {
+        let message = if all {
+            "Pulling all local chat history across all projects".to_string()
+        } else if recursive {
             if hidden {
                 format!(
                     "Pulling chat history recursively for project tree (including hidden directories): {}",

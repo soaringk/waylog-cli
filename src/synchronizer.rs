@@ -374,6 +374,10 @@ mod tests {
             Ok(vec![self.session_path.clone()])
         }
 
+        async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+            Ok(vec![self.session_path.clone()])
+        }
+
         fn has_history(&self) -> bool {
             true
         }

@@ -1,6 +1,8 @@
 use crate::error::Result;
 use crate::providers::base::{ChatSession, Provider};
-use crate::providers::claude::{main_session_files, parse_jsonl_session, select_main_source_paths};
+use crate::providers::claude::{
+    child_directories, main_session_files, parse_jsonl_session, select_main_source_paths,
+};
 use crate::utils::path;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -62,6 +64,15 @@ impl Provider for QoderProvider {
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
         let session_dir = self.session_dir(project_path)?;
         main_session_files(&[session_dir.clone(), session_dir.join("transcript")]).await
+    }
+
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        let mut directories = Vec::new();
+        for project_dir in child_directories(&self.data_dir()?).await? {
+            directories.push(project_dir.clone());
+            directories.push(project_dir.join("transcript"));
+        }
+        main_session_files(&directories).await
     }
 
     fn has_history(&self) -> bool {
@@ -149,5 +160,44 @@ mod tests {
         assert_eq!(parsed.session_id, "transcript");
         assert_eq!(parsed.project_path, project_path);
         assert_eq!(parsed.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_direct_and_transcript_sessions_across_projects() {
+        let temp = TempDir::new().unwrap();
+        let provider = QoderProvider::with_data_dir(temp.path().to_path_buf());
+        let project_a = PathBuf::from("/workspace/a");
+        let project_b = PathBuf::from("/workspace/b");
+        let dir_a = provider.session_dir(&project_a).unwrap();
+        let dir_b = provider.session_dir(&project_b).unwrap();
+
+        let direct_a = dir_a.join("direct-a.jsonl");
+        let transcript_b = dir_b.join("transcript/transcript-b.jsonl");
+        let subagent = dir_a.join("subagents/child.jsonl");
+        let sidechain = dir_b.join("sidechain.jsonl");
+        write_session(&direct_a, "direct-a", &project_a);
+        write_session(&transcript_b, "transcript-b", &project_b);
+        write_session(&subagent, "child", &project_a);
+        fs::write(
+            &sidechain,
+            json!({
+                "type": "user",
+                "sessionId": "sidechain",
+                "isSidechain": true,
+                "message": {"role": "user", "content": [{"type": "text", "text": "skip"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sessions = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains(&direct_a));
+        assert!(sessions.contains(&transcript_b));
+        assert!(!sessions.contains(&subagent));
+        assert!(!sessions.contains(&sidechain));
+
+        let missing = QoderProvider::with_data_dir(temp.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
 }

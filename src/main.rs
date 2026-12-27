@@ -69,6 +69,7 @@ async fn main() {
             Commands::Pull {
                 provider,
                 force,
+                all,
                 recursive,
                 hidden,
                 session,
@@ -81,6 +82,7 @@ async fn main() {
                     PullOptions {
                         provider_name: provider,
                         force,
+                        all,
                         recursive,
                         include_hidden: hidden,
                         session_id: session,

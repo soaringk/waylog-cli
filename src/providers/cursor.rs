@@ -96,6 +96,9 @@ impl Provider for CursorProvider {
             Vec::new()
         })
     }
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        self.get_all_sessions(Path::new("")).await
+    }
     async fn select_source_paths(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         Ok(paths
             .into_iter()

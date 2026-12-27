@@ -9,14 +9,26 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-pub struct ClaudeProvider;
+pub struct ClaudeProvider {
+    data_dir: Option<PathBuf>,
+}
 
 impl ClaudeProvider {
     pub fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    #[cfg(test)]
+    fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+        }
     }
 
     fn data_dir(&self) -> Result<PathBuf> {
+        if let Some(data_dir) = &self.data_dir {
+            return Ok(data_dir.clone());
+        }
         path::get_ai_data_dir("claude").map(|path| path.join("projects"))
     }
 
@@ -27,18 +39,34 @@ impl ClaudeProvider {
     }
 }
 
+pub(super) async fn child_directories(root: &Path) -> Result<Vec<PathBuf>> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut directories = Vec::new();
+    let mut entries = fs::read_dir(root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            directories.push(entry.path());
+        }
+    }
+    Ok(directories)
+}
+
 pub(super) async fn main_session_files(directories: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut candidates = Vec::new();
 
     for directory in directories {
-        if !directory.exists() {
+        if !directory.is_dir() {
             continue;
         }
 
         let mut entries = fs::read_dir(directory).await?;
         while let Some(entry) = entries.next_entry().await? {
             let session_path = entry.path();
-            if session_path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+            if session_path.is_file()
+                && session_path.extension().and_then(|value| value.to_str()) == Some("jsonl")
                 && is_main_session(&session_path).await.unwrap_or(false)
             {
                 let modified = fs::metadata(&session_path).await?.modified()?;
@@ -149,6 +177,11 @@ impl Provider for ClaudeProvider {
 
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
         main_session_files(&[self.session_dir(project_path)?]).await
+    }
+
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        let project_dirs = child_directories(&self.data_dir()?).await?;
+        main_session_files(&project_dirs).await
     }
 
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
@@ -514,5 +547,52 @@ mod tests {
             assert!(adapter.parse_session(&child).await.is_err());
             assert!(adapter.parse_session(&nested).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_main_sessions_across_projects_excluding_subagents() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let project_a = directory.path().join("-workspace-a");
+        let project_b = directory.path().join("-workspace-b");
+        fs::create_dir_all(project_a.join("session-a/subagents"))
+            .await
+            .unwrap();
+        fs::create_dir_all(&project_b).await.unwrap();
+
+        let main_a = project_a.join("main-a.jsonl");
+        let sidechain_a = project_a.join("sidechain-a.jsonl");
+        let nested_subagent = project_a.join("session-a/subagents/agent.jsonl");
+        let main_b = project_b.join("main-b.jsonl");
+        let auxiliary = project_b.join("metadata.json");
+        fs::write(&main_a, "{\"type\":\"user\",\"isSidechain\":false,\"sessionId\":\"a\",\"message\":{\"content\":\"a\"}}")
+            .await
+            .unwrap();
+        fs::write(&sidechain_a, "{\"type\":\"user\",\"isSidechain\":true,\"sessionId\":\"a\",\"message\":{\"content\":\"side\"}}")
+            .await
+            .unwrap();
+        fs::write(
+            &nested_subagent,
+            "{\"type\":\"user\",\"sessionId\":\"a\",\"message\":{\"content\":\"sub\"}}",
+        )
+        .await
+        .unwrap();
+        fs::write(
+            &main_b,
+            "{\"type\":\"user\",\"sessionId\":\"b\",\"message\":{\"content\":\"b\"}}",
+        )
+        .await
+        .unwrap();
+        fs::write(&auxiliary, "{}").await.unwrap();
+
+        let provider = ClaudeProvider::with_data_dir(directory.path().to_path_buf());
+        let sessions = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains(&main_a));
+        assert!(sessions.contains(&main_b));
+        assert!(!sessions.contains(&sidechain_a));
+        assert!(!sessions.contains(&nested_subagent));
+
+        let missing = ClaudeProvider::with_data_dir(directory.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
 }

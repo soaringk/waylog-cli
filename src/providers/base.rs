@@ -303,6 +303,9 @@ pub trait Provider: Send + Sync {
     /// Get all session files for a specific project
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>>;
 
+    /// Get all locally stored session files across all projects
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>>;
+
     /// Check whether provider history is available.
     fn has_history(&self) -> bool;
 }

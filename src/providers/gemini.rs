@@ -1,3 +1,4 @@
+use super::claude::child_directories;
 use super::jsonl::JsonlReader;
 use crate::error::{Result, WaylogError};
 use crate::providers::base::*;
@@ -9,14 +10,26 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 
-pub struct GeminiProvider;
+pub struct GeminiProvider {
+    data_dir: Option<PathBuf>,
+}
 
 impl GeminiProvider {
     pub fn new() -> Self {
-        Self
+        Self { data_dir: None }
+    }
+
+    #[cfg(test)]
+    fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir: Some(data_dir),
+        }
     }
 
     fn data_dir(&self) -> Result<PathBuf> {
+        if let Some(data_dir) = &self.data_dir {
+            return Ok(data_dir.clone());
+        }
         path::get_ai_data_dir("gemini").map(|path| path.join("tmp"))
     }
 
@@ -50,6 +63,15 @@ impl Provider for GeminiProvider {
         let session_dir = self.session_dir(project_path)?;
 
         self.sessions_in(&session_dir).await
+    }
+
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        let chat_dirs = child_directories(&self.data_dir()?)
+            .await?
+            .into_iter()
+            .map(|dir| dir.join("chats"))
+            .collect::<Vec<_>>();
+        self.sessions_in_dirs(&chat_dirs).await
     }
 
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
@@ -91,44 +113,56 @@ impl Provider for GeminiProvider {
 
 impl GeminiProvider {
     async fn sessions_in(&self, session_dir: &Path) -> Result<Vec<PathBuf>> {
-        if !session_dir.exists() {
-            return Ok(Vec::new());
-        }
+        self.sessions_in_dirs(&[session_dir.to_path_buf()]).await
+    }
 
-        // Find all .json files
-        let mut entries = fs::read_dir(&session_dir).await?;
+    async fn sessions_in_dirs(&self, session_dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         let mut candidates = Vec::new();
 
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("json" | "jsonl")
-            ) {
-                // A migrated recording leaves its old snapshot beside the append-only log.
-                if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                    && path.with_extension("json").is_file()
+        for session_dir in session_dirs {
+            if !session_dir.is_dir() {
+                continue;
+            }
+
+            // Find all .json and .jsonl files
+            let mut entries = fs::read_dir(session_dir).await?;
+
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                if path.is_file()
+                    && matches!(
+                        path.extension().and_then(|s| s.to_str()),
+                        Some("json" | "jsonl")
+                    )
                 {
-                    continue;
+                    // A migrated recording leaves its old snapshot beside the append-only log.
+                    if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                        && path.with_extension("json").is_file()
+                    {
+                        continue;
+                    }
+                    let path = self.preferred_recording(path).await;
+                    let kind = if path.extension().and_then(|value| value.to_str()) == Some("jsonl")
+                    {
+                        self.replay_jsonl(&path)
+                            .await
+                            .ok()
+                            .and_then(|(data, _)| data.kind)
+                    } else {
+                        fs::read_to_string(&path)
+                            .await
+                            .ok()
+                            .and_then(|content| {
+                                serde_json::from_str::<GeminiSession>(&content).ok()
+                            })
+                            .and_then(|data| data.kind)
+                    };
+                    if kind.as_deref() == Some("subagent") {
+                        continue;
+                    }
+                    let modified = fs::metadata(&path).await?.modified()?;
+                    candidates.push((path, modified));
                 }
-                let path = self.preferred_recording(path).await;
-                let kind = if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
-                    self.replay_jsonl(&path)
-                        .await
-                        .ok()
-                        .and_then(|(data, _)| data.kind)
-                } else {
-                    fs::read_to_string(&path)
-                        .await
-                        .ok()
-                        .and_then(|content| serde_json::from_str::<GeminiSession>(&content).ok())
-                        .and_then(|data| data.kind)
-                };
-                if kind.as_deref() == Some("subagent") {
-                    continue;
-                }
-                let modified = fs::metadata(&path).await?.modified()?;
-                candidates.push((path, modified));
             }
         }
 
@@ -465,7 +499,7 @@ mod tests {
         .unwrap();
         fs::write(&child, serde_json::json!({"sessionId":"child","kind":"subagent","messages":[{"type":"user","content":"child"}]}).to_string()).await.unwrap();
         assert_eq!(
-            GeminiProvider.sessions_in(dir.path()).await.unwrap(),
+            GeminiProvider::new().sessions_in(dir.path()).await.unwrap(),
             vec![main]
         );
     }
@@ -476,7 +510,7 @@ mod tests {
         let mut lines = vec![serde_json::json!({"sessionId":"test","projectHash":"hash","startTime":"not-a-time","lastUpdated":null}).to_string()];
         lines.extend(records.iter().map(Value::to_string));
         fs::write(&file, lines.join("\n")).await.unwrap();
-        GeminiProvider.parse_session(&file).await.unwrap()
+        GeminiProvider::new().parse_session(&file).await.unwrap()
     }
 
     #[tokio::test]
@@ -537,14 +571,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            GeminiProvider.preferred_recording(snapshot.clone()).await,
+            GeminiProvider::new()
+                .preferred_recording(snapshot.clone())
+                .await,
             snapshot
         );
         fs::write(&log, format!("{header}\n{user}\n{answer}"))
             .await
             .unwrap();
         assert_eq!(
-            GeminiProvider.preferred_recording(snapshot.clone()).await,
+            GeminiProvider::new()
+                .preferred_recording(snapshot.clone())
+                .await,
             log
         );
         fs::write(
@@ -557,11 +595,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            GeminiProvider.preferred_recording(snapshot.clone()).await,
+            GeminiProvider::new()
+                .preferred_recording(snapshot.clone())
+                .await,
             log
         );
         assert_eq!(
-            GeminiProvider
+            GeminiProvider::new()
                 .parse_session(&log)
                 .await
                 .unwrap()
@@ -575,7 +615,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(GeminiProvider.preferred_recording(snapshot).await, log);
+        assert_eq!(
+            GeminiProvider::new().preferred_recording(snapshot).await,
+            log
+        );
     }
 
     #[tokio::test]
@@ -671,7 +714,7 @@ mod tests {
             {"id":"u","type":"user","content":[{"text":"line1\n"},{"text":"line2  "}]},
             {"id":"a","type":"gemini","timestamp":"invalid","content":"answer","displayContent":" "}
         ]}).to_string()).await.unwrap();
-        let session = GeminiProvider.parse_session(&file).await.unwrap();
+        let session = GeminiProvider::new().parse_session(&file).await.unwrap();
         assert!(session.started_at.is_none() && session.updated_at.is_none());
         assert!(session.project_path.as_os_str().is_empty());
         assert_eq!(session.messages[0].content, "line1\nline2  ");
@@ -718,7 +761,7 @@ mod tests {
         )
         .unwrap();
 
-        let provider = GeminiProvider;
+        let provider = GeminiProvider::new();
         let session = provider.parse_session(&session_path).await.unwrap();
 
         assert_eq!(session.session_id, "session-test");
@@ -726,5 +769,58 @@ mod tests {
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[0].content, "Hello");
         assert_eq!(session.messages[1].content, "Hi");
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_sessions_across_projects_excluding_subagents() {
+        let dir = TempDir::new().unwrap();
+        let chats_a = dir.path().join("proj-a/chats");
+        let chats_b = dir.path().join("proj-b/chats");
+        let non_chat_dir = dir.path().join("bin");
+        fs::create_dir_all(&chats_a).await.unwrap();
+        fs::create_dir_all(&chats_b).await.unwrap();
+        fs::create_dir_all(&non_chat_dir).await.unwrap();
+
+        let main_a = chats_a.join("session-a.json");
+        let subagent_a = chats_a.join("session-sub.jsonl");
+        let main_b_snapshot = chats_b.join("session-b.json");
+        let main_b_log = chats_b.join("session-b.jsonl");
+        fs::write(
+            &main_a,
+            serde_json::json!({"sessionId":"a","messages":[{"type":"user","content":"a"}]})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        fs::write(
+            &subagent_a,
+            serde_json::json!({"sessionId":"sub","kind":"subagent","messages":[{"type":"user","content":"sub"}]})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let header = serde_json::json!({"sessionId":"b"});
+        let user = serde_json::json!({"id":"u","type":"user","content":"b"});
+        fs::write(
+            &main_b_snapshot,
+            serde_json::json!({"sessionId":"b","messages":[user]}).to_string(),
+        )
+        .await
+        .unwrap();
+        fs::write(&main_b_log, format!("{header}\n{user}"))
+            .await
+            .unwrap();
+        fs::write(chats_b.join("ignore.txt"), "aux").await.unwrap();
+
+        let provider = GeminiProvider::with_data_dir(dir.path().to_path_buf());
+        let sessions = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains(&main_a));
+        assert!(sessions.contains(&main_b_log));
+        assert!(!sessions.contains(&main_b_snapshot));
+        assert!(!sessions.contains(&subagent_a));
+
+        let missing = GeminiProvider::with_data_dir(dir.path().join("missing"));
+        assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
     }
 }

@@ -8,6 +8,7 @@ WayLog is a local-first Rust CLI that turns coding-agent histories into readable
 
 - `waylog pull` recovers sessions associated with the invocation directory and writes to its `.waylog/history/`.
 - `waylog pull --recursive` adds visible descendant projects to that recovery scope, `--hidden` includes hidden descendants, and `--output-dir` explicitly replaces the destination.
+- `waylog pull --all` (`-a`) collects all local sessions across every project directly from each provider's native data store, without recursive directory walking.
 - `waylog pull --provider <provider> --session <id>` targets one session in local provider history and may write to a caller-managed directory.
 - `--source` parses supplied provider artifacts or a downloaded provider directory tree without local session discovery, allowing collectors and a centralized parser to remain separate while preserving upload grouping.
 - `--include-tool-calls` adds calls and results as `Tool` messages, removes stable protocol wrappers for readability, and falls back to the complete native payload when normalization is unsafe.

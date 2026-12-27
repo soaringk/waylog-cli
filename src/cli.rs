@@ -49,6 +49,10 @@ pub enum Commands {
         #[arg(short, long)]
         force: bool,
 
+        /// Pull all local history across all projects from provider data stores
+        #[arg(short, long, conflicts_with_all = ["recursive", "hidden", "source"])]
+        all: bool,
+
         /// Include descendant projects in one output
         #[arg(short, long)]
         recursive: bool,
@@ -57,7 +61,7 @@ pub enum Commands {
         #[arg(long, visible_alias = "hiden", requires = "recursive")]
         hidden: bool,
 
-        /// Pull only this provider session ID (also filters --source imports)
+        /// Pull only this provider session ID (also filters --source and --all pulls)
         #[arg(long, requires = "provider", conflicts_with = "recursive")]
         session: Option<String>,
 
@@ -143,5 +147,61 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn all_mode_supports_short_flag_and_output_directory() {
+        let long =
+            Cli::try_parse_from(["waylog", "pull", "--all", "--output-dir", "/tmp/out"]).unwrap();
+        assert!(matches!(long.command, Commands::Pull { all: true, .. }));
+
+        let short = Cli::try_parse_from(["waylog", "pull", "-a"]).unwrap();
+        assert!(matches!(short.command, Commands::Pull { all: true, .. }));
+    }
+
+    #[test]
+    fn all_mode_conflicts_with_recursive_source_and_hidden() {
+        assert!(Cli::try_parse_from(["waylog", "pull", "--all", "--recursive"]).is_err());
+        assert!(Cli::try_parse_from([
+            "waylog",
+            "pull",
+            "--all",
+            "--provider",
+            "codex",
+            "--source",
+            "/tmp/raw",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["waylog", "pull", "--all", "--hidden"]).is_err());
+        assert!(
+            Cli::try_parse_from(["waylog", "pull", "--all", "--recursive", "--hidden"]).is_err()
+        );
+    }
+
+    #[test]
+    fn all_mode_is_compatible_with_provider_and_session() {
+        let cli = Cli::try_parse_from([
+            "waylog",
+            "pull",
+            "--all",
+            "--provider",
+            "opencode",
+            "--session",
+            "ses_test",
+            "--output-dir",
+            "/tmp/out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Pull {
+                all: true,
+                provider: Some(_),
+                session: Some(_),
+                output_dir: Some(_),
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["waylog", "pull", "--all", "--session", "ses_test"]).is_err());
     }
 }

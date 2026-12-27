@@ -95,6 +95,10 @@ impl Provider for AntigravityProvider {
         Ok(candidates.into_iter().map(|(p, _)| p).collect())
     }
 
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        self.get_all_sessions(Path::new("")).await
+    }
+
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
         let (session_id, data_dir) = transcript_location(file_path).ok_or_else(|| {
             WaylogError::PathError(format!(

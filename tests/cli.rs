@@ -1039,3 +1039,294 @@ fn gemini_and_antigravity_export_source_trees_and_selected_transcripts_without_p
         assert!(!result.status.success());
     }
 }
+
+#[test]
+fn source_pull_is_incremental_and_honors_force() {
+    for format in ["markdown", "json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("session.jsonl");
+        let output_dir = dir.path().join("out");
+        write_qoder_session(&source, "session-inc", dir.path(), "initial response");
+
+        let base_args = [
+            "pull",
+            "--provider",
+            "qoder",
+            "--source",
+            source.to_str().unwrap(),
+            "--output-dir",
+            output_dir.to_str().unwrap(),
+            "--format",
+            format,
+        ];
+
+        // First pull exports the session.
+        let first = run_waylog(dir.path(), &base_args);
+        assert!(
+            first.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&first.stdout).contains("1 sessions updated, 0 up to date.")
+        );
+
+        let exported = std::fs::read_dir(&output_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let initial_bytes = std::fs::read(&exported).unwrap();
+        let pinned = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&exported)
+            .unwrap()
+            .set_modified(pinned)
+            .unwrap();
+
+        // Second pull without --force sees identical content and leaves the file untouched.
+        let second = run_waylog(dir.path(), &base_args);
+        assert!(
+            second.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&second.stdout).contains("0 sessions updated, 1 up to date.")
+        );
+        assert_eq!(std::fs::read(&exported).unwrap(), initial_bytes);
+        assert_eq!(
+            std::fs::metadata(&exported).unwrap().modified().unwrap(),
+            pinned
+        );
+
+        // Passing --force rewrites even when content is unchanged.
+        let mut forced_args = base_args.to_vec();
+        forced_args.push("--force");
+        let forced = run_waylog(dir.path(), &forced_args);
+        assert!(
+            forced.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&forced.stdout).contains("1 sessions updated, 0 up to date.")
+        );
+        assert!(std::fs::metadata(&exported).unwrap().modified().unwrap() > pinned);
+
+        // Editing source content (same message count) updates the export without --force.
+        std::fs::File::options()
+            .write(true)
+            .open(&exported)
+            .unwrap()
+            .set_modified(pinned)
+            .unwrap();
+        write_qoder_session(&source, "session-inc", dir.path(), "updated response");
+        let updated = run_waylog(dir.path(), &base_args);
+        assert!(
+            updated.status.success(),
+            "{format}: {}",
+            String::from_utf8_lossy(&updated.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&updated.stdout).contains("1 sessions updated, 0 up to date.")
+        );
+        assert!(std::fs::metadata(&exported).unwrap().modified().unwrap() > pinned);
+        let content = std::fs::read_to_string(&exported).unwrap();
+        assert!(content.contains("updated response"));
+        assert!(!content.contains("initial response"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn all_pull_exports_multi_project_local_history_and_supports_session_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let workdir = dir.path().join("unrelated-workdir");
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Codex: active + archived across two different projects
+    let codex_active = fake_home.join(".codex/sessions/2026/04/01");
+    let codex_archive = fake_home.join(".codex/archived_sessions");
+    std::fs::create_dir_all(&codex_active).unwrap();
+    std::fs::create_dir_all(&codex_archive).unwrap();
+    let codex_lines = |id: &str, cwd: &str, text: &str| {
+        [
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+    std::fs::write(
+        codex_active.join("rollout-a.jsonl"),
+        codex_lines("codex-a", "/proj/a", "codex active request"),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_archive.join("rollout-b.jsonl"),
+        codex_lines("codex-b", "/proj/b", "codex archived request"),
+    )
+    .unwrap();
+
+    // Claude: one main session and one nested subagent
+    let claude_proj = fake_home.join(".claude/projects/-proj-c");
+    std::fs::create_dir_all(claude_proj.join("subagents")).unwrap();
+    write_qoder_session(
+        &claude_proj.join("claude-c.jsonl"),
+        "claude-c",
+        Path::new("/proj/c"),
+        "claude main answer",
+    );
+    write_qoder_session(
+        &claude_proj.join("subagents/child.jsonl"),
+        "claude-child",
+        Path::new("/proj/c"),
+        "claude child answer",
+    );
+
+    // OpenCode: two sessions from different projects
+    let opencode_dir = fake_home.join(".local/share/opencode");
+    std::fs::create_dir_all(&opencode_dir).unwrap();
+    let conn = rusqlite::Connection::open(opencode_dir.join("opencode.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);",
+    )
+    .unwrap();
+    for (id, project, text, updated) in [
+        ("ses_d", "/proj/d", "opencode proj d", 1_700_000_001_000_i64),
+        ("ses_e", "/proj/e", "opencode proj e", 1_700_000_002_000_i64),
+    ] {
+        conn.execute(
+            "INSERT INTO session VALUES (?1, ?2, 1700000000000, ?3)",
+            rusqlite::params![id, project, updated],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES (?1, ?2, 1700000000000, ?3)",
+            rusqlite::params![format!("msg_{id}"), id, r#"{"role":"user"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                format!("prt_{id}"),
+                format!("msg_{id}"),
+                id,
+                serde_json::json!({"type":"text","text":text}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let run_with_home = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylog"))
+            .args(args)
+            .current_dir(&workdir)
+            .env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", fake_home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+            .output()
+            .expect("waylog should run")
+    };
+
+    let out_all = dir.path().join("out-all");
+    let output = run_with_home(&["pull", "--all", "--output-dir", out_all.to_str().unwrap()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Pulling all local chat history across all projects"));
+
+    let exported: Vec<_> = std::fs::read_dir(&out_all)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(exported.len(), 5);
+    let combined: String = exported
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "codex active request",
+        "codex archived request",
+        "claude main answer",
+        "opencode proj d",
+        "opencode proj e",
+    ] {
+        assert!(combined.contains(expected), "missing {expected}");
+    }
+    assert!(!combined.contains("claude child answer"));
+
+    // JSON terminal output reports pull_start coherently.
+    let json_output = run_with_home(&[
+        "--output",
+        "json",
+        "pull",
+        "--all",
+        "--output-dir",
+        out_all.to_str().unwrap(),
+    ]);
+    assert!(json_output.status.success());
+    let first_line = String::from_utf8_lossy(&json_output.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let event: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(event["level"], "pull_start");
+    assert_eq!(
+        event["message"],
+        "Pulling all local chat history across all projects"
+    );
+
+    // --all + --provider + --session exports only the matching session and fails when missing.
+    let out_one = dir.path().join("out-one");
+    let selected = run_with_home(&[
+        "pull",
+        "--all",
+        "--provider",
+        "codex",
+        "--session",
+        "codex-b",
+        "--output-dir",
+        out_one.to_str().unwrap(),
+    ]);
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let selected_files: Vec<_> = std::fs::read_dir(&out_one)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(selected_files.len(), 1);
+    assert!(std::fs::read_to_string(&selected_files[0])
+        .unwrap()
+        .contains("codex archived request"));
+
+    let missing = run_with_home(&[
+        "pull",
+        "--all",
+        "--provider",
+        "codex",
+        "--session",
+        "does-not-exist",
+        "--output-dir",
+        dir.path().join("out-missing").to_str().unwrap(),
+    ]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("does-not-exist"));
+}

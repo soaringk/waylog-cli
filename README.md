@@ -15,6 +15,7 @@ WayLog CLI is a lightweight tool written in Rust that exports supported AI codin
 
 - **📦 Project Recovery**: `pull` restores provider sessions associated with the current project.
 - **🗂️ Workspace Recovery**: `pull --recursive` includes visible descendant projects and aggregates their sessions into the current project's WayLog history.
+- **🌐 Global Local Recovery**: `pull --all` collects all local sessions across every project directly from each provider's native data store.
 - **📝 Markdown Native**: All history is saved as high-quality Markdown files with frontmatter metadata.
 
 ## 🚀 Installation
@@ -37,7 +38,7 @@ The installers select the matching GitHub Release binary for macOS, Linux, or Wi
 
 ### Full Sync / Recover History (`pull`)
 
-`pull` reads the current project and writes to its `.waylog/history/`; ancestors never affect it. `--recursive` also scans visible descendant projects and aggregates them into the same output. Use `--hidden` to include hidden descendants or `--output-dir` to replace the destination.
+`pull` reads the current project and writes to its `.waylog/history/`; ancestors never affect it. `--recursive` also scans visible descendant projects and aggregates them into the same output. `--all` (`-a`) collects all local sessions across all projects directly from each provider's native data store without walking the filesystem. Use `--hidden` to include hidden descendants or `--output-dir` to replace the destination.
 
 ```bash
 # Pull all history for the current project
@@ -45,6 +46,10 @@ waylog pull
 
 # Recover one workspace, including descendant projects, into one history
 waylog pull --recursive
+
+# Pull all local history across all projects directly from provider stores
+waylog pull --all
+waylog pull --all --output-dir <directory>
 
 # Include tool calls and results as Tool sections
 waylog pull --include-tool-calls
@@ -62,7 +67,7 @@ waylog pull --provider opencode --session <session-id> --output-dir <directory>
 waylog pull --provider codex --source <conversation/codex> --output-dir <directory>
 ```
 
-A source directory may contain contributor subdirectories. Run the command once per downloaded provider directory; supplied artifacts regenerate their Markdown. Repeated pulls to one `--output-dir` update processed sessions without deleting other files.
+A source directory may contain contributor subdirectories. Run the command once per downloaded provider directory; supplied artifacts use the same incremental content comparison as local pulls, skipping unchanged exports unless `--force` is passed. Repeated pulls to one `--output-dir` update processed sessions without deleting other files.
 
 Tool calls are omitted by default. `--include-tool-calls` groups each recognized request and response into one `Tool` section, removes stable protocol wrappers for readability, and falls back to the complete native payload when normalization is unsafe. Existing Markdown is rewritten when this mode changes.
 
@@ -130,11 +135,11 @@ Providers encrypt or omit most verbatim chains of thought. WayLog exports only t
 | **Qoder** | 🚧 Beta | Reads project-scoped Qoder IDE sessions from `~/.qoder/projects/`. |
 | **QoderWork** | 🚧 Beta | Reads application-wide QoderWork tasks from `~/.qoderwork/projects/`. |
 
-Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, keeping discovery limited to the requested project. Structured exports attribute assistant parts to the model recorded in their turn context. Event-only rollouts are also supported; when response items are available, their stream is used without adding duplicate event messages.
+Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, limiting project pulls to the requested project and collecting all rollouts under `--all`. Structured exports attribute assistant parts to the model recorded in their turn context. Event-only rollouts are also supported; when response items are available, their stream is used without adding duplicate event messages.
 
 Gemini reads JSON snapshots and replays JSONL replacements, checkpoints, patches and rewinds in provider order. When a legacy JSON snapshot and its matching JSONL successor coexist, discovery keeps the more complete snapshot until migration catches up; recorded edits and rewinds make the log authoritative even with fewer messages. Explicit `--source` files are always parsed as supplied. It uses nonempty `displayContent` when recorded, retains readable thoughts, and includes tool calls/results with `--include-tool-calls`. A missing or invalid time stays absent. The project path comes from `.project_root` when available; a hash is not a working directory. Subagent recordings are skipped.
 
-JSONL parsers ignore an unfinished final JSON record only when it has no terminating newline. Other corruption fails that session and leaves its previous export untouched. Normal pulls compare equal-count exports with freshly rendered content, so message edits and metadata changes also refresh them. If an already exported conversation becomes empty after a rewind, its export is rewritten with no turns; unrelated files are untouched.
+JSONL parsers ignore an unfinished final JSON record only when it has no terminating newline. Other corruption fails that session and leaves its previous export untouched. Pulls compare equal-count exports with freshly rendered content, so message edits and metadata changes also refresh them while unchanged exports stay untouched unless `--force` is passed. If an already exported conversation becomes empty after a rewind, its export is rewritten with no turns; unrelated files are untouched.
 
 Claude-family source directories exclude subagent recordings. Explicit subagent/sidechain imports are rejected because they can reuse the parent session identity.
 

@@ -5,8 +5,9 @@
 - **Provider scope:** Providers declare whether their native history is project-scoped or application-wide so recursive recovery does not repeat global scans.
 - **Exports as state:** Each export records the sync progress needed to resume it, avoiding a separate state file or database.
 - **Recursive recovery:** `--recursive` aggregates visible descendant sessions into the current output; `--hidden` includes hidden descendants.
+- **Global local recovery:** `--all` queries each provider's native data store directly across all projects without walking the filesystem, keeping `--session` filtering and incremental sync semantics.
 - **Explicit output:** Pull defaults to the invocation directory's `.waylog/history/`; `--output-dir` replaces it. Ancestor projects never affect pull, and repeated writes preserve unrelated files.
-- **Explicit sources:** `--source` rebuilds supplied provider artifacts or directory trees. `--session` selects one native identity, within supplied artifacts when combined with `--source`, otherwise in local history. Both accept `--output-dir`.
+- **Explicit sources:** `--source` imports supplied provider artifacts or directory trees using the same incremental content comparison as local pulls (`--force` rewrites unchanged outputs). `--session` selects one native identity, within supplied artifacts when combined with `--source`, across all local history when combined with `--all`, otherwise in current-project local history. All modes accept `--output-dir`.
 - **Optional tool output:** `--include-tool-calls` renders tool records with stable wrappers stripped, falling back to the native value when stripping is unsafe.
 - **Model output is one role:** Reasoning, answers, and tool records share `MessageRole::Assistant` and differ by `AssistantOutput`. Making reasoning a sibling would read as a separate speaker and force consumers to rediscover the grouping.
 - **Reasoning follows the native record:** Providers that order reasoning emit `AssistantOutput::Reasoning` records in place. Providers that attach thought summaries to a message keep `MessageMetadata::thoughts`; inventing an order would be fabrication.

@@ -15,6 +15,7 @@ WayLog CLI 是一个轻量级的工具，导出受支持的 AI 编程会话历�
 
 - **📦 项目历史恢复**：`pull` 恢复各工具关联到当前项目的会话。
 - **🗂️ 工作区历史恢复**：`pull --recursive` 纳入可见子项目，并把会话聚合到当前项目的 WayLog 历史中。
+- **🌐 全局本地历史恢复**：`pull --all` 直接从各 provider 的本地数据目录收集全部项目的会话，无需递归遍历目录树。
 - **📝 Markdown 原生**：所有历史记录均保存为带 Frontmatter 元数据的高质量 Markdown 文件。
 
 ## 🚀 安装
@@ -37,7 +38,7 @@ irm https://raw.githubusercontent.com/soaringk/waylog-cli/main/scripts/install.p
 
 ### 全量同步 / 恢复历史 (`pull`)
 
-`pull` 读取当前项目并写入其 `.waylog/history/`，不受父目录影响。`--recursive` 会额外扫描可见子项目并汇总到同一输出。使用 `--hidden` 纳入隐藏子目录，或使用 `--output-dir` 替换输出目录。
+`pull` 读取当前项目并写入其 `.waylog/history/`，不受父目录影响。`--recursive` 会额外扫描可见子项目并汇总到同一输出。`--all`（`-a`）直接从各 provider 的原生数据目录拉取本机全部项目的会话，无需遍历文件系统。使用 `--hidden` 纳入隐藏子目录，或使用 `--output-dir` 替换输出目录。
 
 ```bash
 # 拉取当前项目的所有历史记录
@@ -45,6 +46,10 @@ waylog pull
 
 # 将当前工作区及其子项目聚合到同一份历史中
 waylog pull --recursive
+
+# 直接从各 provider 数据目录拉取本机全部项目的历史记录
+waylog pull --all
+waylog pull --all --output-dir <目录>
 
 # 将工具调用及结果输出为 Tool 段落
 waylog pull --include-tool-calls
@@ -62,7 +67,7 @@ waylog pull --provider opencode --session <session-id> --output-dir <目录>
 waylog pull --provider codex --source <conversation/codex> --output-dir <目录>
 ```
 
-source 目录可以包含贡献者子目录。每个下载后的 provider 目录执行一次；传入的原始记录会重新生成对应 Markdown。多次写入同一个 `--output-dir` 时只更新本轮处理的 session，不删除其他文件。
+source 目录可以包含贡献者子目录。每个下载后的 provider 目录执行一次；传入的原始记录遵循与本地拉取一致的增量内容比对，导出内容未变化时跳过重写，传入 `--force` 可强制重新生成。多次写入同一个 `--output-dir` 时只更新本轮处理的 session，不删除其他文件。
 
 默认省略工具调用。`--include-tool-calls` 会把可识别的调用和结果合并到同一个 `Tool` 段落，删除稳定的协议包装以提高可读性；无法安全标准化时回退到完整原生 payload。模式变化时会重写已有 Markdown。
 
@@ -134,11 +139,11 @@ Claude 系列的源目录扫描会排除子会话记录。显式导入子会话�
 
 Qoder 按当前项目查找会话。QoderWork 任务通常没有工作目录，因此 `waylog pull --provider qoderwork` 会把全部 QoderWork 会话汇总到当前 WayLog 历史目录。
 
-Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，只查找当前项目的会话。结构化导出保留每轮上下文中记录的模型。仅包含事件消息的会话也可导出；如果会话提供 response items，则使用该记录流，不重复加入镜像事件消息。
+Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。结构化导出保留每轮上下文中记录的模型。仅包含事件消息的会话也可导出；如果会话提供 response items，则使用该记录流，不重复加入镜像事件消息。
 
 Gemini 支持 JSON 快照和 JSONL 日志，按原记录顺序重放消息替换、完整检查点、局部修改及 rewind。如果旧 JSON 快照与对应的新 JSONL 日志共存，发现阶段会在迁移尚未完成时保留更完整的旧快照；新日志中明确的修改或 rewind 则以日志为准，即使消息变少。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。子 Agent 会话不会混入主会话。
 
-JSONL 解析器只忽略没有换行结尾、尚未写完整的最后一条 JSON 记录。其他损坏会使该会话导出失败，并保留原导出文件。普通 pull 会比较消息数量相同的导出内容，因此正文和元数据变化也会更新。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
+JSONL 解析器只忽略没有换行结尾、尚未写完整的最后一条 JSON 记录。其他损坏会使该会话导出失败，并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
 Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，未记录项目路径时保持为空。CLI 的 `history.jsonl` 或最近会话缓存可补充项目路径，项目映射缺失或不可读均不会阻止正文导出。
 

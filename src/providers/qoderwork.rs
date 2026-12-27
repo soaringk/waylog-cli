@@ -1,10 +1,11 @@
 use crate::error::Result;
 use crate::providers::base::{ChatSession, Provider};
-use crate::providers::claude::{main_session_files, parse_jsonl_session, select_main_source_paths};
+use crate::providers::claude::{
+    child_directories, main_session_files, parse_jsonl_session, select_main_source_paths,
+};
 use crate::utils::path;
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use tokio::fs;
 
 pub struct QoderWorkProvider {
     data_dir: Option<PathBuf>,
@@ -30,19 +31,7 @@ impl QoderWorkProvider {
     }
 
     async fn session_directories(&self) -> Result<Vec<PathBuf>> {
-        let data_dir = self.data_dir()?;
-        if !data_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut directories = Vec::new();
-        let mut entries = fs::read_dir(data_dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_dir() {
-                directories.push(entry.path());
-            }
-        }
-        Ok(directories)
+        child_directories(&self.data_dir()?).await
     }
 }
 
@@ -80,6 +69,10 @@ impl Provider for QoderWorkProvider {
 
     async fn get_all_sessions(&self, _project_path: &Path) -> Result<Vec<PathBuf>> {
         main_session_files(&self.session_directories().await?).await
+    }
+
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        self.get_all_sessions(Path::new("")).await
     }
 
     fn has_history(&self) -> bool {

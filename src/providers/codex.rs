@@ -73,34 +73,11 @@ impl Provider for CodexProvider {
     }
 
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
-        let mut candidates = Vec::new();
-        for directory in self.data_dirs()? {
-            for entry in walkdir::WalkDir::new(directory)
-                .into_iter()
-                .filter_map(|entry| entry.ok())
-            {
-                let path = entry.path();
-                if path.is_file()
-                    && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                    && self
-                        .probe_project_path(path, project_path)
-                        .await
-                        .unwrap_or(false)
-                {
-                    if let Ok(modified) = fs::metadata(path)
-                        .await
-                        .and_then(|metadata| metadata.modified())
-                    {
-                        candidates.push((path.to_path_buf(), modified));
-                    }
-                }
-            }
-        }
+        self.discover_sessions(Some(project_path)).await
+    }
 
-        // Sort by modification time, newest first
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
-
-        Ok(candidates.into_iter().map(|(p, _)| p).collect())
+    async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
+        self.discover_sessions(None).await
     }
 
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
@@ -271,6 +248,43 @@ impl Provider for CodexProvider {
 }
 
 impl CodexProvider {
+    async fn discover_sessions(&self, project_path: Option<&Path>) -> Result<Vec<PathBuf>> {
+        let mut candidates = Vec::new();
+        for directory in self.data_dirs()? {
+            if !directory.is_dir() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(directory)
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+            {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                    && match project_path {
+                        Some(project) => self
+                            .probe_project_path(path, project)
+                            .await
+                            .unwrap_or(false),
+                        None => true,
+                    }
+                {
+                    if let Ok(modified) = fs::metadata(path)
+                        .await
+                        .and_then(|metadata| metadata.modified())
+                    {
+                        candidates.push((path.to_path_buf(), modified));
+                    }
+                }
+            }
+        }
+
+        // Sort by modification time, newest first
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
+
+        Ok(candidates.into_iter().map(|(p, _)| p).collect())
+    }
+
     async fn probe_project_path(
         &self,
         file_path: &Path,
@@ -483,6 +497,48 @@ mod tests {
                 .into_iter()
                 .next(),
             Some(rollout)
+        );
+    }
+
+    #[tokio::test]
+    async fn discovers_all_local_sessions_across_projects_and_archives() {
+        let dir = TempDir::new().unwrap();
+        let active = dir.path().join("sessions");
+        let archive = dir.path().join("archived_sessions");
+        let missing = dir.path().join("missing_sessions");
+        let nested_active = active.join("2026/04/01");
+        fs::create_dir_all(&nested_active).await.unwrap();
+        fs::create_dir_all(&archive).await.unwrap();
+
+        let older = nested_active.join("rollout-project-a.jsonl");
+        let newer = archive.join("rollout-project-b.jsonl");
+        let auxiliary = archive.join("notes.json");
+        fs::write(&older, session_meta_line("a", Path::new("/project-a")))
+            .await
+            .unwrap();
+        fs::write(&newer, session_meta_line("b", Path::new("/project-b")))
+            .await
+            .unwrap();
+        fs::write(&auxiliary, "{}").await.unwrap();
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(60))
+            .unwrap();
+
+        let provider = CodexProvider::with_data_dirs(vec![missing, active, archive]);
+        assert_eq!(
+            provider.get_all_local_sessions().await.unwrap(),
+            vec![newer, older]
         );
     }
 
