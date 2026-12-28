@@ -76,6 +76,8 @@ async fn main() {
                 source,
                 output_dir,
                 include_tool_calls,
+                include_subagents,
+                include_auto_reviews,
                 format,
             } => {
                 handle_pull(
@@ -85,6 +87,8 @@ async fn main() {
                         all,
                         recursive,
                         include_hidden: hidden,
+                        include_subagents,
+                        include_auto_reviews,
                         session_id: session,
                         source,
                         output_dir,

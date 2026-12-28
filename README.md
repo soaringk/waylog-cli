@@ -54,6 +54,12 @@ waylog pull --all --output-dir <directory>
 # Include tool calls and results as Tool sections
 waylog pull --include-tool-calls
 
+# Include subagent sessions (skipped by default)
+waylog pull --include-subagents
+
+# Include automated approval/review sessions such as Codex Guardian (skipped by default)
+waylog pull --include-auto-reviews
+
 # Write structured JSON for programs instead of Markdown
 waylog pull --format json
 
@@ -135,7 +141,7 @@ Providers encrypt or omit most verbatim chains of thought. WayLog exports only t
 | **Qoder** | 🚧 Beta | Reads project-scoped Qoder IDE sessions from `~/.qoder/projects/`. |
 | **QoderWork** | 🚧 Beta | Reads application-wide QoderWork tasks from `~/.qoderwork/projects/`. |
 
-Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, limiting project pulls to the requested project and collecting all rollouts under `--all`. Structured exports attribute assistant parts to the model recorded in their turn context. Event-only rollouts are also supported; when response items are available, their stream is used without adding duplicate event messages.
+Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, limiting project pulls to the requested project and collecting all rollouts under `--all`. Worker subagents and automated approval/review rollouts (such as Guardian reviews) are skipped independently by default, and can be opted into separately with `--include-subagents` and `--include-auto-reviews`. Structured exports attribute assistant parts to the model recorded in their turn context. Event-only rollouts are also supported; when response items are available, their stream is used without adding duplicate event messages.
 
 Gemini reads JSON snapshots and replays JSONL replacements, checkpoints, patches and rewinds in provider order. When a legacy JSON snapshot and its matching JSONL successor coexist, discovery keeps the more complete snapshot until migration catches up; recorded edits and rewinds make the log authoritative even with fewer messages. Explicit `--source` files are always parsed as supplied. It uses nonempty `displayContent` when recorded, retains readable thoughts, and includes tool calls/results with `--include-tool-calls`. A missing or invalid time stays absent. The project path comes from `.project_root` when available; a hash is not a working directory. Subagent recordings are skipped.
 

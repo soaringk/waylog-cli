@@ -16,6 +16,8 @@ pub struct PullOptions {
     pub all: bool,
     pub recursive: bool,
     pub include_hidden: bool,
+    pub include_subagents: bool,
+    pub include_auto_reviews: bool,
     pub session_id: Option<String>,
     pub source: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
@@ -29,12 +31,16 @@ pub async fn handle_pull(
     output: &mut Output,
 ) -> Result<()> {
     let provider_was_selected = options.provider_name.is_some();
+    let discovery = providers::DiscoveryOptions {
+        include_subagents: options.include_subagents,
+        include_auto_reviews: options.include_auto_reviews,
+    };
     let providers_to_sync = if let Some(ref name) = options.provider_name {
-        vec![providers::get_provider(name)?]
+        vec![providers::get_provider_with_options(name, discovery)?]
     } else {
         providers::list_providers()
             .into_iter()
-            .map(providers::get_provider)
+            .map(|name| providers::get_provider_with_options(name, discovery))
             .collect::<Result<Vec<_>>>()?
     };
 
@@ -61,6 +67,8 @@ async fn pull_with_providers(
         all,
         recursive,
         include_hidden,
+        include_subagents: _,
+        include_auto_reviews: _,
         session_id,
         source,
         output_dir,
@@ -368,6 +376,8 @@ mod tests {
                 all: false,
                 recursive: true,
                 include_hidden: false,
+                include_subagents: false,
+                include_auto_reviews: false,
                 session_id: None,
                 source: None,
                 output_dir: Some(out_default.clone()),
@@ -406,6 +416,8 @@ mod tests {
                 all: false,
                 recursive: true,
                 include_hidden: true,
+                include_subagents: false,
+                include_auto_reviews: false,
                 session_id: None,
                 source: None,
                 output_dir: Some(out_hidden.clone()),
@@ -470,6 +482,8 @@ mod tests {
                 all: true,
                 recursive: false,
                 include_hidden: false,
+                include_subagents: false,
+                include_auto_reviews: false,
                 session_id: None,
                 source: None,
                 output_dir: Some(out_all.clone()),
@@ -496,6 +510,8 @@ mod tests {
                 all: true,
                 recursive: false,
                 include_hidden: false,
+                include_subagents: false,
+                include_auto_reviews: false,
                 session_id: Some("session-b".to_string()),
                 source: None,
                 output_dir: Some(out_one.clone()),
@@ -526,6 +542,8 @@ mod tests {
                 all: true,
                 recursive: false,
                 include_hidden: false,
+                include_subagents: false,
+                include_auto_reviews: false,
                 session_id: Some("missing".to_string()),
                 source: None,
                 output_dir: Some(temp_dir.path().join("out-missing")),
@@ -565,6 +583,8 @@ mod tests {
             all: false,
             recursive: false,
             include_hidden: false,
+            include_subagents: false,
+            include_auto_reviews: false,
             session_id: None,
             source: Some(source.clone()),
             output_dir: Some(output_dir.clone()),

@@ -14,21 +14,44 @@ pub mod qoderwork;
 use crate::error::{Result, WaylogError};
 use std::sync::Arc;
 
-/// Get a provider by name
+/// Controls optional filtering applied during provider session discovery.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscoveryOptions {
+    pub include_subagents: bool,
+    pub include_auto_reviews: bool,
+}
+
+/// Get a provider by name with default discovery options.
 pub fn get_provider(name: &str) -> Result<Arc<dyn base::Provider>> {
+    get_provider_with_options(name, DiscoveryOptions::default())
+}
+
+/// Get a provider by name with explicit discovery filter preferences.
+pub fn get_provider_with_options(
+    name: &str,
+    options: DiscoveryOptions,
+) -> Result<Arc<dyn base::Provider>> {
     match name.to_lowercase().as_str() {
-        "antigravity" | "antigravity-cli" => Ok(Arc::new(antigravity::AntigravityProvider::new())),
-        "antigravity-2" | "antigravity-2.0" => Ok(Arc::new(
-            antigravity::AntigravityProvider::for_surface("antigravity-2", "antigravity"),
+        "antigravity" | "antigravity-cli" => Ok(Arc::new(
+            antigravity::AntigravityProvider::new()
+                .with_include_subagents(options.include_subagents),
         )),
-        "antigravity-ide" => Ok(Arc::new(antigravity::AntigravityProvider::for_surface(
-            "antigravity-ide",
-            "antigravity-ide",
-        ))),
+        "antigravity-2" | "antigravity-2.0" => Ok(Arc::new(
+            antigravity::AntigravityProvider::for_surface("antigravity-2", "antigravity")
+                .with_include_subagents(options.include_subagents),
+        )),
+        "antigravity-ide" => Ok(Arc::new(
+            antigravity::AntigravityProvider::for_surface("antigravity-ide", "antigravity-ide")
+                .with_include_subagents(options.include_subagents),
+        )),
         "cursor" => Ok(Arc::new(cursor::CursorProvider::new())),
         "dsh" | "deepseek-harness" => Ok(Arc::new(dsh::DshProvider::new())),
         "grok" | "grok-build" => Ok(Arc::new(grok::GrokProvider::new())),
-        "codex" => Ok(Arc::new(codex::CodexProvider::new())),
+        "codex" => Ok(Arc::new(
+            codex::CodexProvider::new()
+                .with_include_subagents(options.include_subagents)
+                .with_include_auto_reviews(options.include_auto_reviews),
+        )),
         "claude" | "claude-code" => Ok(Arc::new(claude::ClaudeProvider::new())),
         "gemini" => Ok(Arc::new(gemini::GeminiProvider::new())),
         "opencode" => Ok(Arc::new(opencode::OpenCodeProvider::new())),

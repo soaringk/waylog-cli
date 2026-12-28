@@ -54,6 +54,12 @@ waylog pull --all --output-dir <目录>
 # 将工具调用及结果输出为 Tool 段落
 waylog pull --include-tool-calls
 
+# 包含子 Agent 会话（默认跳过）
+waylog pull --include-subagents
+
+# 包含自动审批/评审会话，如 Codex Guardian（默认跳过）
+waylog pull --include-auto-reviews
+
 # 面向程序输出结构化 JSON，而不是 Markdown
 waylog pull --format json
 
@@ -139,7 +145,7 @@ Claude 系列的源目录扫描会排除子会话记录。显式导入子会话�
 
 Qoder 按当前项目查找会话。QoderWork 任务通常没有工作目录，因此 `waylog pull --provider qoderwork` 会把全部 QoderWork 会话汇总到当前 WayLog 历史目录。
 
-Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。结构化导出保留每轮上下文中记录的模型。仅包含事件消息的会话也可导出；如果会话提供 response items，则使用该记录流，不重复加入镜像事件消息。
+Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。普通子 Agent 会话与自动审批会话（如 Guardian review）默认分别跳过，可按需通过 `--include-subagents` 和 `--include-auto-reviews` 独立开启。结构化导出保留每轮上下文中记录的模型。仅包含事件消息的会话也可导出；如果会话提供 response items，则使用该记录流，不重复加入镜像事件消息。
 
 Gemini 支持 JSON 快照和 JSONL 日志，按原记录顺序重放消息替换、完整检查点、局部修改及 rewind。如果旧 JSON 快照与对应的新 JSONL 日志共存，发现阶段会在迁移尚未完成时保留更完整的旧快照；新日志中明确的修改或 rewind 则以日志为准，即使消息变少。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。子 Agent 会话不会混入主会话。
 

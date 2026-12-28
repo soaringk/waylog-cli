@@ -82,6 +82,14 @@ pub enum Commands {
         #[arg(long)]
         include_tool_calls: bool,
 
+        /// Include subagent sessions (skipped by default)
+        #[arg(long)]
+        include_subagents: bool,
+
+        /// Include automated approval/review sessions such as Codex Guardian (skipped by default)
+        #[arg(long)]
+        include_auto_reviews: bool,
+
         /// Representation of each exported session file
         #[arg(long, value_name = "FORMAT", default_value = "markdown")]
         format: ExportFormatArg,
@@ -146,6 +154,43 @@ mod tests {
             cli.command,
             Commands::Pull {
                 include_tool_calls: true,
+                include_subagents: false,
+                include_auto_reviews: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn subagents_and_auto_reviews_are_independent_opt_in_flags() {
+        let default_cli = Cli::try_parse_from(["waylog", "pull"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Commands::Pull {
+                include_subagents: false,
+                include_auto_reviews: false,
+                ..
+            }
+        ));
+
+        let subagents_only =
+            Cli::try_parse_from(["waylog", "pull", "--include-subagents"]).unwrap();
+        assert!(matches!(
+            subagents_only.command,
+            Commands::Pull {
+                include_subagents: true,
+                include_auto_reviews: false,
+                ..
+            }
+        ));
+
+        let auto_reviews_only =
+            Cli::try_parse_from(["waylog", "pull", "--include-auto-reviews"]).unwrap();
+        assert!(matches!(
+            auto_reviews_only.command,
+            Commands::Pull {
+                include_subagents: false,
+                include_auto_reviews: true,
                 ..
             }
         ));

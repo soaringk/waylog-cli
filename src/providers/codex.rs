@@ -12,17 +12,35 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct CodexProvider {
     data_dirs: Option<Vec<PathBuf>>,
+    include_subagents: bool,
+    include_auto_reviews: bool,
 }
 
 impl CodexProvider {
     pub fn new() -> Self {
-        Self { data_dirs: None }
+        Self {
+            data_dirs: None,
+            include_subagents: false,
+            include_auto_reviews: false,
+        }
+    }
+
+    pub fn with_include_subagents(mut self, include_subagents: bool) -> Self {
+        self.include_subagents = include_subagents;
+        self
+    }
+
+    pub fn with_include_auto_reviews(mut self, include_auto_reviews: bool) -> Self {
+        self.include_auto_reviews = include_auto_reviews;
+        self
     }
 
     #[cfg(test)]
     fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             data_dirs: Some(vec![data_dir]),
+            include_subagents: false,
+            include_auto_reviews: false,
         }
     }
 
@@ -30,7 +48,14 @@ impl CodexProvider {
     fn with_data_dirs(directories: Vec<PathBuf>) -> Self {
         Self {
             data_dirs: Some(directories),
+            include_subagents: false,
+            include_auto_reviews: false,
         }
+    }
+
+    fn should_skip(&self, flags: SessionMetaFlags) -> bool {
+        (!self.include_auto_reviews && flags.is_auto_review)
+            || (!self.include_subagents && flags.is_subagent)
     }
 
     fn data_dirs(&self) -> Result<Vec<PathBuf>> {
@@ -78,6 +103,24 @@ impl Provider for CodexProvider {
 
     async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
         self.discover_sessions(None).await
+    }
+
+    async fn select_source_paths(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+        let mut selected = Vec::new();
+        for path in paths {
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if !self.include_subagents || !self.include_auto_reviews {
+                if let Ok((_, flags)) = self.probe_session_meta(&path).await {
+                    if self.should_skip(flags) {
+                        continue;
+                    }
+                }
+            }
+            selected.push(path);
+        }
+        Ok(selected)
     }
 
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
@@ -259,22 +302,30 @@ impl CodexProvider {
                 .filter_map(|entry| entry.ok())
             {
                 let path = entry.path();
-                if path.is_file()
-                    && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                    && match project_path {
-                        Some(project) => self
-                            .probe_project_path(path, project)
-                            .await
-                            .unwrap_or(false),
-                        None => true,
+                if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                if !self.include_subagents || !self.include_auto_reviews || project_path.is_some() {
+                    let Ok((cwd, flags)) = self.probe_session_meta(path).await else {
+                        continue;
+                    };
+                    if self.should_skip(flags) {
+                        continue;
                     }
+                    if let Some(project) = project_path {
+                        let Some(cwd) = cwd else {
+                            continue;
+                        };
+                        if !paths_equivalent(&cwd, project).await {
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(modified) = fs::metadata(path)
+                    .await
+                    .and_then(|metadata| metadata.modified())
                 {
-                    if let Ok(modified) = fs::metadata(path)
-                        .await
-                        .and_then(|metadata| metadata.modified())
-                    {
-                        candidates.push((path.to_path_buf(), modified));
-                    }
+                    candidates.push((path.to_path_buf(), modified));
                 }
             }
         }
@@ -290,12 +341,27 @@ impl CodexProvider {
         file_path: &Path,
         target_project_path: &Path,
     ) -> Result<bool> {
+        let (cwd, _) = self.probe_session_meta(file_path).await?;
+        match cwd {
+            Some(cwd) => Ok(paths_equivalent(&cwd, target_project_path).await),
+            None => Ok(false),
+        }
+    }
+
+    async fn probe_session_meta(
+        &self,
+        file_path: &Path,
+    ) -> Result<(Option<PathBuf>, SessionMetaFlags)> {
         let file = fs::File::open(file_path).await?;
         let reader = BufReader::new(file);
         let mut lines = reader.lines();
 
         // Scan first 50 lines (session_meta is usually first)
         let mut checked_lines = 0;
+        let mut cwd: Option<PathBuf> = None;
+        let mut flags = SessionMetaFlags::default();
+        let mut saw_meta = false;
+
         while let Some(line) = lines.next_line().await? {
             if checked_lines >= 50 {
                 break;
@@ -303,17 +369,23 @@ impl CodexProvider {
             checked_lines += 1;
 
             if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
-                if let Some(cwd_str) = event
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| payload.get("cwd"))
-                    .and_then(Value::as_str)
-                {
-                    return Ok(paths_equivalent(Path::new(cwd_str), target_project_path).await);
+                if let Some(payload) = event.payload.as_ref() {
+                    if event.event_type == "session_meta" && !saw_meta {
+                        saw_meta = true;
+                        flags = classify_session_meta(payload);
+                    }
+                    if cwd.is_none() {
+                        if let Some(cwd_str) = payload.get("cwd").and_then(Value::as_str) {
+                            cwd = Some(PathBuf::from(cwd_str));
+                        }
+                    }
+                    if saw_meta && cwd.is_some() {
+                        break;
+                    }
                 }
             }
         }
-        Ok(false)
+        Ok((cwd, flags))
     }
 
     fn parse_response_item(
@@ -387,6 +459,54 @@ struct CodexEvent {
     event_type: String,
     timestamp: Option<String>,
     payload: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SessionMetaFlags {
+    is_auto_review: bool,
+    is_subagent: bool,
+}
+
+fn classify_session_meta(payload: &Value) -> SessionMetaFlags {
+    let is_guardian_thread = payload
+        .get("thread_source")
+        .and_then(Value::as_str)
+        .is_some_and(|source| source == "guardian_review");
+    let is_guardian_source = match payload.get("source") {
+        Some(Value::String(source)) => matches!(source.as_str(), "guardian" | "guardian_review"),
+        Some(Value::Object(map)) => map
+            .get("subagent")
+            .and_then(Value::as_object)
+            .and_then(|sub| sub.get("other"))
+            .and_then(Value::as_str)
+            .is_some_and(|other| other == "guardian"),
+        _ => false,
+    };
+    if is_guardian_thread || is_guardian_source {
+        return SessionMetaFlags {
+            is_auto_review: true,
+            is_subagent: false,
+        };
+    }
+
+    let has_parent_thread = payload
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty());
+    let is_subagent_thread = payload
+        .get("thread_source")
+        .and_then(Value::as_str)
+        .is_some_and(|source| source == "subagent");
+    let is_subagent_source = match payload.get("source") {
+        Some(Value::String(source)) => source == "subagent",
+        Some(Value::Object(map)) => map.contains_key("subagent"),
+        _ => false,
+    };
+
+    SessionMetaFlags {
+        is_auto_review: false,
+        is_subagent: has_parent_thread || is_subagent_thread || is_subagent_source,
+    }
 }
 
 fn rollout_session_id(file_path: &Path, meta_id: &str) -> String {
@@ -1035,6 +1155,141 @@ mod tests {
                 (MessageRole::Assistant(AssistantOutput::Message), "Found it"),
                 (MessageRole::System, "<permissions instructions>"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_auto_reviews_and_subagents_independently() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("workspace");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let write_rollout = |name: &str, meta_payload: Value| {
+            let path = dir.path().join(name);
+            let lines = [
+                serde_json::json!({
+                    "type": "session_meta",
+                    "timestamp": "2026-12-28T00:00:00Z",
+                    "payload": meta_payload,
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "timestamp": "2026-12-28T00:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}]
+                    }
+                }),
+            ];
+            std::fs::write(
+                &path,
+                lines
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            path
+        };
+
+        let user_main = write_rollout(
+            "user-main.jsonl",
+            serde_json::json!({
+                "id": "main-1",
+                "cwd": project,
+                "source": "vscode",
+                "thread_source": "user",
+            }),
+        );
+        let user_side = write_rollout(
+            "user-side.jsonl",
+            serde_json::json!({
+                "id": "side-1",
+                "cwd": project,
+                "forked_from_id": "main-1",
+                "source": "vscode",
+                "thread_source": "user",
+            }),
+        );
+        let guardian_subagent = write_rollout(
+            "guardian-sub.jsonl",
+            serde_json::json!({
+                "id": "guard-1",
+                "cwd": project,
+                "parent_thread_id": "main-1",
+                "source": {"subagent": {"other": "guardian"}},
+                "thread_source": "guardian_review",
+            }),
+        );
+        let guardian_standalone = write_rollout(
+            "guardian-standalone.jsonl",
+            serde_json::json!({
+                "id": "guard-2",
+                "cwd": project,
+                "source": "cli",
+                "thread_source": "guardian_review",
+            }),
+        );
+        let worker_subagent = write_rollout(
+            "worker-subagent.jsonl",
+            serde_json::json!({
+                "id": "sub-1",
+                "cwd": project,
+                "parent_thread_id": "main-1",
+                "source": {"subagent": "review"},
+            }),
+        );
+
+        let all_inputs = vec![
+            user_main.clone(),
+            user_side.clone(),
+            guardian_subagent.clone(),
+            guardian_standalone.clone(),
+            worker_subagent.clone(),
+        ];
+
+        // Default: both auto-reviews and subagents are skipped.
+        let default_provider = CodexProvider::with_data_dir(dir.path().to_path_buf());
+        let local_default = default_provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(local_default.len(), 2);
+        assert!(local_default.contains(&user_main));
+        assert!(local_default.contains(&user_side));
+        assert_eq!(
+            default_provider
+                .select_source_paths(all_inputs.clone())
+                .await
+                .unwrap(),
+            vec![user_main.clone(), user_side.clone()]
+        );
+
+        // --include-subagents only: includes worker subagent, STILL skips both guardian rollouts.
+        let subagents_only =
+            CodexProvider::with_data_dir(dir.path().to_path_buf()).with_include_subagents(true);
+        let local_sub = subagents_only.get_all_local_sessions().await.unwrap();
+        assert_eq!(local_sub.len(), 3);
+        assert!(local_sub.contains(&worker_subagent));
+        assert!(!local_sub.contains(&guardian_subagent));
+        assert!(!local_sub.contains(&guardian_standalone));
+
+        // --include-auto-reviews only: includes both guardian rollouts, STILL skips worker subagent.
+        let reviews_only =
+            CodexProvider::with_data_dir(dir.path().to_path_buf()).with_include_auto_reviews(true);
+        let local_rev = reviews_only.get_all_local_sessions().await.unwrap();
+        assert_eq!(local_rev.len(), 4);
+        assert!(local_rev.contains(&guardian_subagent));
+        assert!(local_rev.contains(&guardian_standalone));
+        assert!(!local_rev.contains(&worker_subagent));
+
+        // Both enabled: includes all 5.
+        let both_on = CodexProvider::with_data_dir(dir.path().to_path_buf())
+            .with_include_subagents(true)
+            .with_include_auto_reviews(true);
+        assert_eq!(both_on.get_all_local_sessions().await.unwrap().len(), 5);
+        assert_eq!(
+            both_on.select_source_paths(all_inputs).await.unwrap().len(),
+            5
         );
     }
 }

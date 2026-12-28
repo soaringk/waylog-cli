@@ -17,6 +17,7 @@ pub struct AntigravityProvider {
     data_dir: Option<PathBuf>,
     name: &'static str,
     directory: &'static str,
+    include_subagents: bool,
 }
 
 impl AntigravityProvider {
@@ -29,7 +30,13 @@ impl AntigravityProvider {
             data_dir: None,
             name,
             directory,
+            include_subagents: false,
         }
+    }
+
+    pub fn with_include_subagents(mut self, include_subagents: bool) -> Self {
+        self.include_subagents = include_subagents;
+        self
     }
 
     #[cfg(test)]
@@ -38,6 +45,7 @@ impl AntigravityProvider {
             data_dir: Some(data_dir),
             name: "antigravity",
             directory: "antigravity-cli",
+            include_subagents: false,
         }
     }
 
@@ -66,7 +74,11 @@ impl Provider for AntigravityProvider {
         }
 
         let _ = project_path;
-        let subagents = Self::subagent_conversation_ids(&data_dir);
+        let subagents = if self.include_subagents {
+            HashSet::new()
+        } else {
+            Self::subagent_conversation_ids(&data_dir)
+        };
         let mut conversation_ids = HashSet::new();
         let brain = data_dir.join("brain");
         if brain.is_dir() {
@@ -154,12 +166,14 @@ impl Provider for AntigravityProvider {
                 if !is_preferred {
                     return false;
                 }
-                if let Some((session_id, data_dir)) = transcript_location(path) {
-                    let subagents = subagent_cache
-                        .entry(data_dir.to_path_buf())
-                        .or_insert_with(|| Self::subagent_conversation_ids(data_dir));
-                    if subagents.contains(session_id) {
-                        return false;
+                if !self.include_subagents {
+                    if let Some((session_id, data_dir)) = transcript_location(path) {
+                        let subagents = subagent_cache
+                            .entry(data_dir.to_path_buf())
+                            .or_insert_with(|| Self::subagent_conversation_ids(data_dir));
+                        if subagents.contains(session_id) {
+                            return false;
+                        }
                     }
                 }
                 true
@@ -618,6 +632,7 @@ mod tests {
                 data_dir: Some(dir.path().to_path_buf()),
                 name,
                 directory: surface,
+                include_subagents: false,
             };
             assert!(!provider.is_project_scoped());
             assert_eq!(
