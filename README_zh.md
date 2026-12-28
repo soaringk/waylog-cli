@@ -38,7 +38,7 @@ irm https://raw.githubusercontent.com/soaringk/waylog-cli/main/scripts/install.p
 
 ### 全量同步 / 恢复历史 (`pull`)
 
-`pull` 读取当前项目并写入其 `.waylog/history/`，不受父目录影响。`--recursive` 会额外扫描可见子项目并汇总到同一输出。`--all`（`-a`）直接从各 provider 的原生数据目录拉取本机全部项目的会话，无需遍历文件系统。使用 `--hidden` 纳入隐藏子目录，或使用 `--output-dir` 替换输出目录。
+`pull` 读取当前项目并写入其 `.waylog/history/`，不受父目录影响。`--recursive`（`-r`）直接从各 provider 数据目录发现本地会话，并按当前目录树过滤（默认跳过隐藏子目录、保留无项目路径的会话，传 `-H` / `--hidden` 可纳入隐藏子目录）。`--all`（`-a`）直接从各 provider 的原生数据目录拉取本机全部项目的会话。使用 `--output-dir` 替换输出目录。
 
 ```bash
 # 拉取当前项目的所有历史记录
@@ -145,7 +145,7 @@ Gemini 支持 JSON 快照和 JSONL 日志，按原记录顺序重放消息替换
 
 JSONL 解析器遇到孤立损坏行或没有换行结尾的未写完尾行时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
-Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话；未记录项目路径时保持为空。CLI 的 `history.jsonl` 或最近会话缓存可补充项目路径，项目映射缺失或不可读均不会阻止正文导出。
+Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、最近会话缓存或 `conversation_summaries.db` 的 `workspace_uris` 读取，项目映射缺失或不可读均不会阻止正文导出。
 
 收集 Antigravity 历史时，需保留产品目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构。需要项目路径时，同时保留与 `brain/` 同级的 `history.jsonl` 或缓存。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
 

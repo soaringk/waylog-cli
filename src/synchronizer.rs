@@ -3,9 +3,104 @@ use crate::exporter::{self, ExportOptions};
 use crate::providers::base::Provider;
 use crate::session::SessionTracker;
 use crate::utils::path;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tracing::debug;
+
+/// Filters parsed sessions during `--recursive` pulls against a root directory.
+///
+/// Sessions without a recorded `project_path` are preserved. Sessions with a
+/// recorded path must equal `root` or sit under it, excluding `.waylog` and,
+/// unless `include_hidden` is set, any `.`-prefixed descendant component.
+#[derive(Debug, Clone)]
+pub(crate) struct RecursiveScope {
+    root: PathBuf,
+    include_hidden: bool,
+}
+
+impl RecursiveScope {
+    pub(crate) fn new(root: &Path, include_hidden: bool) -> Self {
+        Self {
+            root: normalize_scope_path(root),
+            include_hidden,
+        }
+    }
+
+    pub(crate) fn matches(&self, project_path: &Path) -> bool {
+        if project_path.as_os_str().is_empty() {
+            return true;
+        }
+
+        let normalized = normalize_scope_path(project_path);
+        let Ok(relative) = normalized.strip_prefix(&self.root) else {
+            return false;
+        };
+
+        for component in relative.components() {
+            if let Component::Normal(name) = component {
+                let name = name.to_string_lossy();
+                if name == crate::init::WAYLOG_DIR {
+                    return false;
+                }
+                if !self.include_hidden && name.starts_with('.') {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) | Some(Component::CurDir) => {
+                    out.push(component.as_os_str());
+                }
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn normalize_scope_path(path: &Path) -> PathBuf {
+    let cleaned = lexical_clean(path);
+    if let Ok(canonical) = std::fs::canonicalize(&cleaned) {
+        return canonical;
+    }
+
+    let mut tail = Vec::new();
+    let mut cursor = cleaned.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut canonical) = std::fs::canonicalize(parent) {
+            for segment in tail.into_iter().rev() {
+                canonical.push(segment);
+            }
+            return canonical;
+        }
+        cursor = parent;
+    }
+
+    cleaned
+}
 
 /// Synchronizes parsed provider conversations with their local exports.
 pub(crate) struct Synchronizer {
@@ -43,6 +138,7 @@ impl Synchronizer {
         session_paths: Vec<PathBuf>,
         force: bool,
         session_id: Option<&str>,
+        recursive_scope: Option<&RecursiveScope>,
     ) -> Vec<(PathBuf, SyncStatus)> {
         let mut results = Vec::new();
         for session_path in session_paths {
@@ -53,14 +149,24 @@ impl Synchronizer {
             {
                 Ok(sessions) => {
                     for session in sessions {
-                        let status = match session {
-                            Ok(session) => match self.sync_parsed_session(session, force).await {
-                                Ok(status) => status,
-                                Err(error) => SyncStatus::Failed(error.to_string()),
-                            },
-                            Err(error) => SyncStatus::Failed(format!("Parse error: {error}")),
-                        };
-                        results.push((session_path.clone(), status));
+                        match session {
+                            Ok(session) => {
+                                if let Some(scope) = recursive_scope {
+                                    if !scope.matches(&session.project_path) {
+                                        continue;
+                                    }
+                                }
+                                let status = match self.sync_parsed_session(session, force).await {
+                                    Ok(status) => status,
+                                    Err(error) => SyncStatus::Failed(error.to_string()),
+                                };
+                                results.push((session_path.clone(), status));
+                            }
+                            Err(error) => results.push((
+                                session_path.clone(),
+                                SyncStatus::Failed(format!("Parse error: {error}")),
+                            )),
+                        }
                     }
                 }
                 Err(error) => results.push((
@@ -284,7 +390,7 @@ mod tests {
                     session: session.clone(),
                 });
                 let status = Synchronizer::new(provider, history.clone(), tracker, options)
-                    .sync_selected_paths(vec![source.clone()], false, None)
+                    .sync_selected_paths(vec![source.clone()], false, None, None)
                     .await
                     .pop()
                     .unwrap()
@@ -305,7 +411,7 @@ mod tests {
                 session,
             });
             let status = Synchronizer::new(provider, history.clone(), tracker, options)
-                .sync_selected_paths(vec![source.clone()], false, None)
+                .sync_selected_paths(vec![source.clone()], false, None, None)
                 .await
                 .pop()
                 .unwrap()
@@ -342,7 +448,7 @@ mod tests {
                 session: session.clone(),
             });
             let status = Synchronizer::new(provider, history.clone(), tracker, options)
-                .sync_selected_paths(vec![source.clone()], false, None)
+                .sync_selected_paths(vec![source.clone()], false, None, None)
                 .await
                 .pop()
                 .unwrap()
@@ -444,7 +550,7 @@ Second message
         );
 
         let status = synchronizer
-            .sync_selected_paths(vec![session_path.clone()], false, None)
+            .sync_selected_paths(vec![session_path.clone()], false, None, None)
             .await
             .pop()
             .unwrap()
@@ -468,7 +574,7 @@ Second message
             Synchronizer::new(provider, history_dir, tracker, ExportOptions::default());
 
         let status = synchronizer
-            .sync_selected_paths(vec![session_path.clone()], false, None)
+            .sync_selected_paths(vec![session_path.clone()], false, None, None)
             .await
             .pop()
             .unwrap()
@@ -510,7 +616,7 @@ Second message
             tracker,
             ExportOptions::default(),
         )
-        .sync_selected_paths(vec![session_path.clone()], false, None)
+        .sync_selected_paths(vec![session_path.clone()], false, None, None)
         .await
         .pop()
         .unwrap()
@@ -547,7 +653,7 @@ Second message
                 ..Default::default()
             },
         )
-        .sync_selected_paths(vec![session_path.clone()], false, None)
+        .sync_selected_paths(vec![session_path.clone()], false, None, None)
         .await
         .pop()
         .unwrap()
@@ -590,5 +696,56 @@ Second message
             session_id_filename_component(session_id),
             "rollout-2026-07-20T11%3A41%3A43-019f7d9d-8583-7260-b494-56fb96900012"
         );
+    }
+
+    #[test]
+    fn recursive_scope_filters_paths_and_preserves_unscoped_sessions() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path().join("code");
+        let visible = root.join("app").join("nested");
+        let hidden = root.join(".worktree").join("app");
+        let nested_hidden = root.join("app").join(".claude");
+        let waylog = root.join(".waylog").join("history");
+        let nested_waylog = root.join("app").join(".waylog");
+        let sibling = temp_dir.path().join("code-other");
+        let outside = temp_dir.path().join("elsewhere");
+        std::fs::create_dir_all(&visible).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+
+        let default_scope = RecursiveScope::new(&root, false);
+        assert!(default_scope.matches(Path::new("")));
+        assert!(default_scope.matches(&root));
+        assert!(default_scope.matches(&visible));
+        assert!(default_scope.matches(&root.join("deleted-repo").join("sub")));
+        assert!(!default_scope.matches(&hidden));
+        assert!(!default_scope.matches(&nested_hidden));
+        assert!(!default_scope.matches(&waylog));
+        assert!(!default_scope.matches(&nested_waylog));
+        assert!(!default_scope.matches(&sibling));
+        assert!(!default_scope.matches(&outside));
+
+        let hidden_scope = RecursiveScope::new(&root, true);
+        assert!(hidden_scope.matches(Path::new("")));
+        assert!(hidden_scope.matches(&root));
+        assert!(hidden_scope.matches(&visible));
+        assert!(hidden_scope.matches(&hidden));
+        assert!(hidden_scope.matches(&nested_hidden));
+        assert!(!hidden_scope.matches(&waylog));
+        assert!(!hidden_scope.matches(&nested_waylog));
+        assert!(!hidden_scope.matches(&outside));
+    }
+
+    #[test]
+    fn recursive_scope_allows_root_under_hidden_ancestor() {
+        let temp_dir = TempDir::new().unwrap();
+        let hidden_root = temp_dir.path().join(".workspace").join("code");
+        let visible_child = hidden_root.join("repo");
+        let hidden_child = hidden_root.join(".hidden-repo");
+        std::fs::create_dir_all(&visible_child).unwrap();
+
+        let scope = RecursiveScope::new(&hidden_root, false);
+        assert!(scope.matches(&hidden_root));
+        assert!(scope.matches(&visible_child));
+        assert!(!scope.matches(&hidden_child));
     }
 }

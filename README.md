@@ -38,7 +38,7 @@ The installers select the matching GitHub Release binary for macOS, Linux, or Wi
 
 ### Full Sync / Recover History (`pull`)
 
-`pull` reads the current project and writes to its `.waylog/history/`; ancestors never affect it. `--recursive` also scans visible descendant projects and aggregates them into the same output. `--all` (`-a`) collects all local sessions across all projects directly from each provider's native data store without walking the filesystem. Use `--hidden` to include hidden descendants or `--output-dir` to replace the destination.
+`pull` reads the current project and writes to its `.waylog/history/`; ancestors never affect it. `--recursive` (`-r`) discovers local sessions directly from each provider's store and keeps sessions under the current directory tree (plus sessions with no recorded project path), skipping hidden descendants unless `-H` / `--hidden` is passed. `--all` (`-a`) collects all local sessions across all projects directly from each provider's native data store. Use `--output-dir` to replace the destination.
 
 ```bash
 # Pull all history for the current project
@@ -145,7 +145,7 @@ Claude-family source directories exclude subagent recordings. Explicit subagent/
 
 Qoder follows the current project. QoderWork tasks usually have no working directory, so `waylog pull --provider qoderwork` collects all QoderWork sessions into the current WayLog history.
 
-Antigravity’s surface roots are `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/` and `~/.gemini/antigravity-ide/`. Discovery is application-wide and skips child subagent conversations recorded in `conversation_summaries.db`; an unrecorded project path stays absent. CLI `history.jsonl` or its last-conversation cache can supply the project path, but missing or unreadable project metadata does not prevent transcript export.
+Antigravity’s surface roots are `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/` and `~/.gemini/antigravity-ide/`. Discovery is application-wide and skips child subagent conversations recorded in `conversation_summaries.db`; an unrecorded project path stays absent. Project paths are read from CLI `history.jsonl`, the last-conversation cache, or `workspace_uris` in `conversation_summaries.db`, and missing or unreadable project metadata does not prevent transcript export.
 
 For collected Antigravity histories, retain `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` beneath the copied surface root. Keep its `history.jsonl` or cache alongside `brain/` when project metadata is needed. Detached transcripts with an ambiguous identity are rejected. Metadata is read from the supplied tree.
 

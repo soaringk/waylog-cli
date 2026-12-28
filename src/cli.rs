@@ -58,7 +58,7 @@ pub enum Commands {
         recursive: bool,
 
         /// Include hidden descendants when using --recursive
-        #[arg(long, visible_alias = "hiden", requires = "recursive")]
+        #[arg(short = 'H', long, visible_alias = "hiden", requires = "recursive")]
         hidden: bool,
 
         /// Pull only this provider session ID (also filters --source and --all pulls)
@@ -134,7 +134,9 @@ mod tests {
     #[test]
     fn hidden_directories_require_recursive_mode() {
         assert!(Cli::try_parse_from(["waylog", "pull", "--hidden"]).is_err());
+        assert!(Cli::try_parse_from(["waylog", "pull", "-H"]).is_err());
         assert!(Cli::try_parse_from(["waylog", "pull", "--recursive", "--hidden"]).is_ok());
+        assert!(Cli::try_parse_from(["waylog", "pull", "-r", "-H"]).is_ok());
     }
 
     #[test]

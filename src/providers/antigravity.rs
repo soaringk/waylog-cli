@@ -4,7 +4,7 @@ use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -293,22 +293,103 @@ impl AntigravityProvider {
                     continue;
                 };
 
-                if entry.conversation_id.as_deref() == Some(conversation_id) {
+                if entry.conversation_id.as_deref() == Some(conversation_id)
+                    && !entry.workspace.trim().is_empty()
+                {
                     return Ok(Some(PathBuf::from(entry.workspace)));
                 }
             }
         }
         let cache_path = data_dir.join("cache/last_conversations.json");
         if cache_path.is_file() {
-            let mapping: HashMap<String, String> =
-                serde_json::from_slice(&fs::read(cache_path).await?)?;
-            if let Some((workspace, _)) = mapping.into_iter().find(|(_, id)| id == conversation_id)
-            {
-                return Ok(Some(PathBuf::from(workspace)));
+            match fs::read(&cache_path)
+                .await
+                .map_err(WaylogError::from)
+                .and_then(|bytes| {
+                    serde_json::from_slice::<HashMap<String, String>>(&bytes)
+                        .map_err(WaylogError::from)
+                }) {
+                Ok(mapping) => {
+                    if let Some((workspace, _)) = mapping.into_iter().find(|(workspace, id)| {
+                        id == conversation_id && !workspace.trim().is_empty()
+                    }) {
+                        return Ok(Some(PathBuf::from(workspace)));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %cache_path.display(),
+                        conversation_id,
+                        "Could not read Antigravity last_conversations cache"
+                    );
+                }
             }
         }
 
+        if let Some(workspace) = Self::workspace_path_from_db(data_dir, conversation_id) {
+            return Ok(Some(workspace));
+        }
+
         Ok(None)
+    }
+
+    fn workspace_path_from_db(data_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+        let db_path = data_dir.join("conversation_summaries.db");
+        if !db_path.is_file() {
+            return None;
+        }
+        match Self::read_workspace_path_from_db(&db_path, conversation_id) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %db_path.display(),
+                    conversation_id,
+                    "Could not read Antigravity workspace metadata from database"
+                );
+                None
+            }
+        }
+    }
+
+    fn read_workspace_path_from_db(
+        db_path: &Path,
+        conversation_id: &str,
+    ) -> std::result::Result<Option<PathBuf>, rusqlite::Error> {
+        let connection = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+
+        let has_table: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(None);
+        }
+
+        let mut columns_query = connection.prepare("PRAGMA table_info(conversation_summaries)")?;
+        let columns: HashSet<String> = columns_query
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        if !columns.contains("conversation_id") || !columns.contains("workspace_uris") {
+            return Ok(None);
+        }
+
+        let raw_uris: Option<String> = connection
+            .query_row(
+                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                [conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        Ok(raw_uris.as_deref().and_then(parse_workspace_uris))
     }
 
     async fn transcript_path_for_conversation(&self, conversation_id: &str) -> Option<PathBuf> {
@@ -327,6 +408,83 @@ impl AntigravityProvider {
 
         let transcript = log_dir.join("transcript.jsonl");
         transcript.exists().then_some(transcript)
+    }
+}
+
+fn parse_workspace_uris(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return match value {
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .find_map(workspace_uri_to_path),
+            Value::String(uri) => workspace_uri_to_path(&uri),
+            _ => None,
+        };
+    }
+    workspace_uri_to_path(trimmed)
+}
+
+fn workspace_uri_to_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = if let Some(local) = rest.strip_prefix("localhost/") {
+            format!("/{local}")
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            return None;
+        };
+        let decoded = percent_decode_utf8(&path_part);
+        let normalized = if decoded.len() >= 3
+            && decoded.as_bytes()[0] == b'/'
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            &decoded[1..]
+        } else {
+            decoded.as_str()
+        };
+        let normalized = normalized.trim();
+        return (!normalized.is_empty()).then(|| PathBuf::from(normalized));
+    }
+    if trimmed.contains("://") {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -798,5 +956,85 @@ mod tests {
             provider.get_all_local_sessions().await.unwrap(),
             vec![transcript]
         );
+    }
+
+    #[tokio::test]
+    async fn reads_project_path_from_conversation_summaries_workspace_uris() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        let make_transcript = |id: &str| {
+            let logs = data_dir
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript_full.jsonl");
+            std::fs::write(
+                &path,
+                r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hello"}"#,
+            )
+            .unwrap();
+            path
+        };
+
+        let unix_tx = make_transcript("unix-ws");
+        let encoded_tx = make_transcript("encoded-ws");
+        let empty_tx = make_transcript("empty-ws");
+
+        let db_path = data_dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('unix-ws', '[\"file:///Users/cody/Desktop/code/app\"]');
+            INSERT INTO conversation_summaries VALUES ('encoded-ws', '[\"file:///Users/cody/My%20Code/%E9%A1%B9%E7%9B%AE\"]');
+            INSERT INTO conversation_summaries VALUES ('empty-ws', '[]');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = std::fs::read(&db_path).unwrap();
+        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
+
+        let unix_session = provider.parse_session(&unix_tx).await.unwrap();
+        assert_eq!(
+            unix_session.project_path,
+            PathBuf::from("/Users/cody/Desktop/code/app")
+        );
+
+        let encoded_session = provider.parse_session(&encoded_tx).await.unwrap();
+        assert_eq!(
+            encoded_session.project_path,
+            PathBuf::from("/Users/cody/My Code/项目")
+        );
+
+        let empty_session = provider.parse_session(&empty_tx).await.unwrap();
+        assert!(empty_session.project_path.as_os_str().is_empty());
+
+        // Metadata DB must never be modified.
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn workspace_uri_parsing_handles_file_uris_windows_and_ignores_remote() {
+        assert_eq!(
+            parse_workspace_uris(r#"["file:///Users/cody/.raft/agents/123"]"#),
+            Some(PathBuf::from("/Users/cody/.raft/agents/123"))
+        );
+        assert_eq!(
+            parse_workspace_uris(r#"["file://localhost/tmp/demo%20dir"]"#),
+            Some(PathBuf::from("/tmp/demo dir"))
+        );
+        assert_eq!(
+            parse_workspace_uris(r#"["file:///C%3A/Users/cody/repo"]"#),
+            Some(PathBuf::from("C:/Users/cody/repo"))
+        );
+        assert_eq!(
+            parse_workspace_uris(r#"["vscode-remote://ssh-remote+box/home/cody/repo"]"#),
+            None
+        );
+        assert_eq!(parse_workspace_uris("[]"), None);
     }
 }

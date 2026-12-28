@@ -2,14 +2,13 @@ use crate::error::{Result, WaylogError};
 use crate::exporter::ExportOptions;
 use crate::output::Output;
 use crate::providers::base::Provider;
-use crate::synchronizer::SyncStatus;
+use crate::synchronizer::{RecursiveScope, SyncStatus};
 use crate::{providers, session, synchronizer};
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::debug;
-use walkdir::{DirEntry, WalkDir};
+use walkdir::WalkDir;
 
 pub struct PullOptions {
     pub provider_name: Option<String>,
@@ -70,12 +69,10 @@ async fn pull_with_providers(
     } = options;
     output.pull_start(&project_path, all, recursive, include_hidden)?;
 
-    let project_paths = if all || source.is_some() {
-        Vec::new()
-    } else if recursive {
-        collect_project_paths(&project_path, include_hidden)
+    let recursive_scope = if recursive && !all && source.is_none() {
+        Some(RecursiveScope::new(&project_path, include_hidden))
     } else {
-        vec![project_path.clone()]
+        None
     };
     let history_dir =
         output_dir.unwrap_or_else(|| crate::utils::path::get_waylog_dir(&project_path));
@@ -112,7 +109,7 @@ async fn pull_with_providers(
             } else {
                 paths
             }
-        } else if all {
+        } else if all || recursive {
             provider.get_all_local_sessions().await?
         } else if let Some(session_id) = &session_id {
             let session_path = provider
@@ -124,11 +121,16 @@ async fn pull_with_providers(
                 })?;
             vec![session_path]
         } else {
-            collect_session_paths(provider.clone(), &project_paths).await?
+            provider.get_all_sessions(&project_path).await?
         };
 
         let results = synchronizer
-            .sync_selected_paths(session_paths, force, session_id.as_deref())
+            .sync_selected_paths(
+                session_paths,
+                force,
+                session_id.as_deref(),
+                recursive_scope.as_ref(),
+            )
             .await;
         if results.is_empty() {
             if let Some(session_id) = &session_id {
@@ -221,72 +223,6 @@ fn collect_source_paths(source: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn collect_project_paths(root: &Path, include_hidden: bool) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let walker = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| should_visit_directory(entry, include_hidden));
-
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) => {
-                debug!("Skipping unreadable path during recursive pull: {}", err);
-                continue;
-            }
-        };
-
-        if entry.file_type().is_dir() {
-            paths.push(entry.into_path());
-        }
-    }
-
-    paths
-}
-
-fn should_visit_directory(entry: &DirEntry, include_hidden: bool) -> bool {
-    if entry.depth() == 0 {
-        return true;
-    }
-
-    if !entry.file_type().is_dir() {
-        return true;
-    }
-
-    let name = entry.file_name().to_string_lossy();
-    if name == crate::init::WAYLOG_DIR {
-        return false;
-    }
-
-    include_hidden || !name.starts_with('.')
-}
-
-async fn collect_session_paths(
-    provider: Arc<dyn Provider>,
-    project_paths: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
-    if !provider.is_project_scoped() {
-        return match project_paths.first() {
-            Some(project_path) => provider.get_all_sessions(project_path).await,
-            None => Ok(Vec::new()),
-        };
-    }
-
-    let mut session_paths = Vec::new();
-    let mut seen = HashSet::new();
-
-    for project_path in project_paths {
-        for session_path in provider.get_all_sessions(project_path).await? {
-            if seen.insert(session_path.clone()) {
-                session_paths.push(session_path);
-            }
-        }
-    }
-
-    Ok(session_paths)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +239,7 @@ mod tests {
     struct MockProvider {
         sessions_by_project: HashMap<PathBuf, Vec<PathBuf>>,
         local_sessions: Vec<PathBuf>,
+        session_projects: HashMap<PathBuf, PathBuf>,
         history_available: bool,
         project_scoped: bool,
         get_all_calls: AtomicUsize,
@@ -326,13 +263,18 @@ mod tests {
                 .unwrap_or("mock")
                 .to_string();
             let content = fs::read_to_string(file_path).unwrap_or_else(|_| "hello".to_string());
+            let project_path = self
+                .session_projects
+                .get(file_path)
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("/project"));
             let fixed_time = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
                 .unwrap()
                 .with_timezone(&Utc);
             Ok(ChatSession {
                 session_id,
                 provider: self.name().to_string(),
-                project_path: PathBuf::from("/project"),
+                project_path,
                 started_at: Some(fixed_time),
                 updated_at: Some(fixed_time),
                 messages: vec![ChatMessage {
@@ -363,109 +305,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collect_project_paths_skips_hidden_directories_by_default() {
-        let temp_dir = TempDir::new().unwrap();
-        let root = temp_dir.path();
-        fs::create_dir_all(root.join("visible").join("nested")).unwrap();
-        fs::create_dir_all(root.join(".hidden")).unwrap();
-        fs::create_dir_all(root.join(".waylog").join("history")).unwrap();
-
-        let paths = collect_project_paths(root, false);
-
-        assert!(paths.contains(&root.to_path_buf()));
-        assert!(paths.contains(&root.join("visible")));
-        assert!(paths.contains(&root.join("visible").join("nested")));
-        assert!(!paths.contains(&root.join(".hidden")));
-        assert!(!paths.contains(&root.join(".waylog")));
-    }
-
-    #[test]
-    fn collect_project_paths_includes_hidden_directories_except_waylog() {
-        let temp_dir = TempDir::new().unwrap();
-        let root = temp_dir.path();
-        fs::create_dir_all(root.join("visible")).unwrap();
-        fs::create_dir_all(root.join(".hidden").join("nested")).unwrap();
-        fs::create_dir_all(root.join(".waylog").join("history")).unwrap();
-
-        let paths = collect_project_paths(root, true);
-
-        assert!(paths.contains(&root.to_path_buf()));
-        assert!(paths.contains(&root.join("visible")));
-        assert!(paths.contains(&root.join(".hidden")));
-        assert!(paths.contains(&root.join(".hidden").join("nested")));
-        assert!(!paths.contains(&root.join(".waylog")));
-        assert!(!paths.contains(&root.join(".waylog").join("history")));
-    }
-
-    #[test]
-    fn collect_project_paths_keeps_nested_projects_but_skips_their_waylog_dirs() {
-        let temp_dir = TempDir::new().unwrap();
-        let root = temp_dir.path();
-        let nested_project = root.join("nested-project");
-        let nested_waylog = nested_project.join(".waylog");
-
-        fs::create_dir_all(nested_waylog.join("history")).unwrap();
-        fs::create_dir_all(nested_project.join("src")).unwrap();
-
-        let paths = collect_project_paths(root, false);
-
-        assert!(paths.contains(&root.to_path_buf()));
-        assert!(paths.contains(&nested_project));
-        assert!(paths.contains(&nested_project.join("src")));
-        assert!(!paths.contains(&nested_waylog));
-        assert!(!paths.contains(&nested_waylog.join("history")));
-    }
-
     #[tokio::test]
-    async fn collect_session_paths_deduplicates_across_project_paths() {
+    async fn recursive_pull_filters_sessions_in_one_local_scan_and_respects_hidden() {
         let temp_dir = TempDir::new().unwrap();
-        let project_a = temp_dir.path().join("a");
-        let project_b = temp_dir.path().join("b");
-        let shared = temp_dir.path().join("shared.jsonl");
-        let unique = temp_dir.path().join("unique.jsonl");
+        let root = temp_dir.path().join("workspace");
+        let visible_dir = root.join("app").join("nested");
+        let hidden_dir = root.join(".hidden").join("app");
+        let waylog_dir = root.join(".waylog").join("history");
+        let outside_dir = temp_dir.path().join("outside");
+        fs::create_dir_all(&visible_dir).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::create_dir_all(&waylog_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let s_root = temp_dir.path().join("s-root.jsonl");
+        let s_visible = temp_dir.path().join("s-visible.jsonl");
+        let s_unscoped = temp_dir.path().join("s-unscoped.jsonl");
+        let s_hidden = temp_dir.path().join("s-hidden.jsonl");
+        let s_waylog = temp_dir.path().join("s-waylog.jsonl");
+        let s_outside = temp_dir.path().join("s-outside.jsonl");
+        for (path, body) in [
+            (&s_root, "root session"),
+            (&s_visible, "visible session"),
+            (&s_unscoped, "unscoped session"),
+            (&s_hidden, "hidden session"),
+            (&s_waylog, "waylog session"),
+            (&s_outside, "outside session"),
+        ] {
+            fs::write(path, body).unwrap();
+        }
 
         let provider = Arc::new(MockProvider {
-            sessions_by_project: HashMap::from([
-                (project_a.clone(), vec![shared.clone(), unique.clone()]),
-                (project_b.clone(), vec![shared.clone()]),
+            sessions_by_project: HashMap::new(),
+            local_sessions: vec![
+                s_root.clone(),
+                s_visible.clone(),
+                s_unscoped.clone(),
+                s_hidden.clone(),
+                s_waylog.clone(),
+                s_outside.clone(),
+            ],
+            session_projects: HashMap::from([
+                (s_root.clone(), root.clone()),
+                (s_visible.clone(), visible_dir.clone()),
+                (s_unscoped.clone(), PathBuf::new()),
+                (s_hidden.clone(), hidden_dir.clone()),
+                (s_waylog.clone(), waylog_dir.clone()),
+                (s_outside.clone(), outside_dir.clone()),
             ]),
-            local_sessions: Vec::new(),
-            history_available: true,
-            project_scoped: true,
-            get_all_calls: AtomicUsize::new(0),
-            get_all_local_calls: AtomicUsize::new(0),
-        });
-
-        let sessions = collect_session_paths(provider.clone(), &[project_a, project_b])
-            .await
-            .unwrap();
-
-        assert_eq!(sessions, vec![shared, unique]);
-        assert_eq!(provider.get_all_calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[tokio::test]
-    async fn collect_session_paths_scans_global_provider_once() {
-        let temp_dir = TempDir::new().unwrap();
-        let project_a = temp_dir.path().join("a");
-        let project_b = temp_dir.path().join("b");
-        let session = temp_dir.path().join("global.jsonl");
-        let provider = Arc::new(MockProvider {
-            sessions_by_project: HashMap::from([(project_a.clone(), vec![session.clone()])]),
-            local_sessions: Vec::new(),
             history_available: true,
             project_scoped: false,
             get_all_calls: AtomicUsize::new(0),
             get_all_local_calls: AtomicUsize::new(0),
         });
 
-        let sessions = collect_session_paths(provider.clone(), &[project_a, project_b])
-            .await
-            .unwrap();
+        let out_default = temp_dir.path().join("out-default");
+        let mut output = Output::new(true, false);
+        pull_with_providers(
+            PullOptions {
+                provider_name: Some("mock".to_string()),
+                force: false,
+                all: false,
+                recursive: true,
+                include_hidden: false,
+                session_id: None,
+                source: None,
+                output_dir: Some(out_default.clone()),
+                export: ExportOptions::default(),
+                verbose: false,
+            },
+            root.clone(),
+            vec![provider.clone()],
+            true,
+            &mut output,
+        )
+        .await
+        .unwrap();
 
-        assert_eq!(sessions, vec![session]);
-        assert_eq!(provider.get_all_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.get_all_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.get_all_local_calls.load(Ordering::Relaxed), 1);
+
+        let exported_default: String = fs::read_dir(&out_default)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(fs::read_dir(&out_default).unwrap().count(), 3);
+        assert!(exported_default.contains("root session"));
+        assert!(exported_default.contains("visible session"));
+        assert!(exported_default.contains("unscoped session"));
+        assert!(!exported_default.contains("hidden session"));
+        assert!(!exported_default.contains("waylog session"));
+        assert!(!exported_default.contains("outside session"));
+
+        let out_hidden = temp_dir.path().join("out-hidden");
+        pull_with_providers(
+            PullOptions {
+                provider_name: Some("mock".to_string()),
+                force: false,
+                all: false,
+                recursive: true,
+                include_hidden: true,
+                session_id: None,
+                source: None,
+                output_dir: Some(out_hidden.clone()),
+                export: ExportOptions::default(),
+                verbose: false,
+            },
+            root,
+            vec![provider.clone()],
+            true,
+            &mut output,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.get_all_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.get_all_local_calls.load(Ordering::Relaxed), 2);
+        let exported_hidden: String = fs::read_dir(&out_hidden)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(fs::read_dir(&out_hidden).unwrap().count(), 4);
+        assert!(exported_hidden.contains("hidden session"));
+        assert!(!exported_hidden.contains("waylog session"));
+        assert!(!exported_hidden.contains("outside session"));
     }
 
     #[test]
@@ -489,6 +454,7 @@ mod tests {
         let provider = Arc::new(MockProvider {
             sessions_by_project: HashMap::from([(project_a.clone(), vec![session_a.clone()])]),
             local_sessions: vec![session_a.clone(), session_b.clone()],
+            session_projects: HashMap::new(),
             history_available: true,
             project_scoped: true,
             get_all_calls: AtomicUsize::new(0),
@@ -585,6 +551,7 @@ mod tests {
         let provider = Arc::new(MockProvider {
             sessions_by_project: HashMap::new(),
             local_sessions: Vec::new(),
+            session_projects: HashMap::new(),
             history_available: false,
             project_scoped: true,
             get_all_calls: AtomicUsize::new(0),

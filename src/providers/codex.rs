@@ -640,7 +640,7 @@ mod tests {
             tracker,
             options,
         )
-        .sync_selected_paths(all_paths.clone(), false, None)
+        .sync_selected_paths(all_paths.clone(), false, None, None)
         .await;
         assert_eq!(first.len(), 3);
         assert!(first
@@ -655,7 +655,7 @@ mod tests {
         );
         let second =
             crate::synchronizer::Synchronizer::new(provider, history_dir, tracker, options)
-                .sync_selected_paths(all_paths, false, None)
+                .sync_selected_paths(all_paths, false, None, None)
                 .await;
         assert_eq!(second.len(), 3);
         assert!(second

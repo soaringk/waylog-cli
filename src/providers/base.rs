@@ -252,6 +252,7 @@ pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
 
     /// Whether session discovery is limited to a project path.
+    #[allow(dead_code)]
     fn is_project_scoped(&self) -> bool {
         true
     }
