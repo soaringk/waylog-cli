@@ -183,7 +183,7 @@ async fn pull_with_providers(
         return Err(WaylogError::AllSessionsFailed(total_failed));
     }
 
-    output.summary(total_synced, total_uptodate, &history_dir)?;
+    output.summary(total_synced, total_uptodate, total_failed, &history_dir)?;
 
     Ok(())
 }

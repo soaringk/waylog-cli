@@ -418,7 +418,14 @@ fn codex_source_exports_a_live_tail_and_models_but_rejects_committed_corruption(
     let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(document["turns"][1]["parts"][0]["model"], "recorded-model");
     assert_eq!(document["message_count"], 2);
+
+    // An isolated malformed committed line is skipped so the valid records still export.
     std::fs::write(&source, format!("{live}\n")).unwrap();
+    assert!(run_waylog(dir.path(), &args).status.success());
+    assert_eq!(std::fs::read(&exported).unwrap(), bytes);
+
+    // A file with zero valid records and parse errors still fails and preserves the export.
+    std::fs::write(&source, "{\"type\":\n").unwrap();
     assert!(!run_waylog(dir.path(), &args).status.success());
     assert_eq!(std::fs::read(exported).unwrap(), bytes);
 }
@@ -1329,4 +1336,70 @@ fn all_pull_exports_multi_project_local_history_and_supports_session_filter() {
     ]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("does-not-exist"));
+}
+
+#[test]
+fn partial_failure_summary_reports_failed_count_in_text_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    write_qoder_session(&source.join("valid.jsonl"), "valid-id", dir.path(), "ok");
+    std::fs::write(source.join("broken.jsonl"), "not valid json\n").unwrap();
+
+    let out_text = dir.path().join("out-text");
+    let text_run = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "qoder",
+            "--source",
+            source.to_str().unwrap(),
+            "--output-dir",
+            out_text.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        text_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_run.stdout);
+    assert!(
+        stdout.contains("1 sessions updated, 0 up to date, 1 failed."),
+        "unexpected stdout: {stdout}"
+    );
+
+    let out_json = dir.path().join("out-json");
+    let json_run = run_waylog(
+        dir.path(),
+        &[
+            "--output",
+            "json",
+            "pull",
+            "--provider",
+            "qoder",
+            "--source",
+            source.to_str().unwrap(),
+            "--output-dir",
+            out_json.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        json_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let summary_line = String::from_utf8_lossy(&json_run.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["level"] == "summary")
+        .expect("summary JSON event");
+    assert!(
+        summary_line["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("1 synced, 0 up to date, 1 failed; history:"),
+        "unexpected json summary: {summary_line}"
+    );
 }

@@ -133,27 +133,47 @@ impl Output {
         &mut self,
         synced: usize,
         uptodate: usize,
+        failed: usize,
         history_dir: &std::path::Path,
     ) -> io::Result<()> {
         if !self.quiet() {
             if self.json() {
-                self.print_json(
-                    "summary",
-                    &format!(
+                let message = if failed > 0 {
+                    format!(
+                        "{} synced, {} up to date, {} failed; history: {}",
+                        synced,
+                        uptodate,
+                        failed,
+                        history_dir.display()
+                    )
+                } else {
+                    format!(
                         "{} synced, {} up to date; history: {}",
                         synced,
                         uptodate,
                         history_dir.display()
-                    ),
-                )?;
+                    )
+                };
+                self.print_json("summary", &message)?;
             } else {
-                writeln!(
-                    self.stdout(),
-                    "\n{} Pull complete! {} sessions updated, {} up to date.",
-                    Emoji("✨", ""),
-                    synced,
-                    uptodate
-                )?;
+                if failed > 0 {
+                    writeln!(
+                        self.stdout(),
+                        "\n{} Pull complete! {} sessions updated, {} up to date, {} failed.",
+                        Emoji("✨", ""),
+                        synced,
+                        uptodate,
+                        failed
+                    )?;
+                } else {
+                    writeln!(
+                        self.stdout(),
+                        "\n{} Pull complete! {} sessions updated, {} up to date.",
+                        Emoji("✨", ""),
+                        synced,
+                        uptodate
+                    )?;
+                }
                 writeln!(self.stdout(), "History: {}", history_dir.display())?;
             }
         }

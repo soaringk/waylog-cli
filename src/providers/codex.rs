@@ -61,7 +61,7 @@ impl Provider for CodexProvider {
                 };
                 if path.is_file()
                     && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
-                    && (stem == session_id || stem.ends_with(session_id))
+                    && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
                     && self.probe_project_path(path, project_path).await?
                 {
                     return Ok(Some(path.to_path_buf()));
@@ -107,7 +107,7 @@ impl Provider for CodexProvider {
                             .and_then(Value::as_str)
                             .filter(|id| !id.is_empty())
                         {
-                            session_id = id.to_string();
+                            session_id = rollout_session_id(file_path, id);
                         }
                         if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
                             session_project_path = PathBuf::from(cwd);
@@ -389,6 +389,17 @@ struct CodexEvent {
     payload: Option<Value>,
 }
 
+fn rollout_session_id(file_path: &Path, meta_id: &str) -> String {
+    if let Some(stem) = file_path.file_stem().and_then(|stem| stem.to_str()) {
+        if let Some((prefix, suffix)) = stem.split_once(&format!("{meta_id}_")) {
+            if !suffix.is_empty() && (prefix.is_empty() || prefix.ends_with('-')) {
+                return format!("{meta_id}_{suffix}");
+            }
+        }
+    }
+    meta_id.to_string()
+}
+
 async fn paths_equivalent(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -540,6 +551,116 @@ mod tests {
             provider.get_all_local_sessions().await.unwrap(),
             vec![newer, older]
         );
+    }
+
+    #[tokio::test]
+    async fn forked_rollouts_keep_unique_session_ids_and_stable_repeat_pulls() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        let sessions_dir = dir.path().join("sessions/2026/12/25");
+        let history_dir = dir.path().join("out");
+        fs::create_dir_all(&project).await.unwrap();
+        fs::create_dir_all(&sessions_dir).await.unwrap();
+
+        let root_id = "01a27772-773a-7e80-b905-409eb38fd26e";
+        let fork_a_id = "01a29762-d3c7-74d2-8df5-c7d2ad163110";
+        let fork_b_id = "01a2ab49-c0f9-7c63-9f8a-cdad0dd02c1e";
+
+        let write_rollout = |name: &str, text: &str| {
+            let path = sessions_dir.join(name);
+            let lines = [
+                session_meta_line(root_id, &project),
+                serde_json::json!({
+                    "type": "response_item",
+                    "timestamp": "2026-12-25T00:00:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n");
+            std::fs::write(&path, lines).unwrap();
+            path
+        };
+
+        let parent = write_rollout(
+            &format!("rollout-2026-12-15T10-05-20-{root_id}.jsonl"),
+            "parent conversation",
+        );
+        let fork_a = write_rollout(
+            &format!("rollout-2026-12-21T14-56-06-{root_id}_{fork_a_id}.jsonl"),
+            "first continuation",
+        );
+        let fork_b = write_rollout(
+            &format!("rollout-2026-12-25T11-41-07-{root_id}_{fork_b_id}.jsonl"),
+            "second continuation",
+        );
+
+        let provider =
+            std::sync::Arc::new(CodexProvider::with_data_dir(dir.path().join("sessions")));
+        assert_eq!(
+            provider.parse_session(&parent).await.unwrap().session_id,
+            root_id
+        );
+        assert_eq!(
+            provider.parse_session(&fork_a).await.unwrap().session_id,
+            format!("{root_id}_{fork_a_id}")
+        );
+        assert_eq!(
+            provider.parse_session(&fork_b).await.unwrap().session_id,
+            format!("{root_id}_{fork_b_id}")
+        );
+        assert_eq!(
+            provider.find_session(&project, root_id).await.unwrap(),
+            Some(parent.clone())
+        );
+        assert_eq!(
+            provider
+                .find_session(&project, &format!("{root_id}_{fork_a_id}"))
+                .await
+                .unwrap(),
+            Some(fork_a.clone())
+        );
+
+        // First sync exports 3 distinct files; second sync reports UpToDate for all 3.
+        let all_paths = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(all_paths.len(), 3);
+        let options = crate::exporter::ExportOptions::default();
+        let tracker = std::sync::Arc::new(
+            crate::session::SessionTracker::new(&history_dir, provider.name(), options.format)
+                .await
+                .unwrap(),
+        );
+        let first = crate::synchronizer::Synchronizer::new(
+            provider.clone(),
+            history_dir.clone(),
+            tracker,
+            options,
+        )
+        .sync_selected_paths(all_paths.clone(), false, None)
+        .await;
+        assert_eq!(first.len(), 3);
+        assert!(first
+            .iter()
+            .all(|(_, status)| matches!(status, crate::synchronizer::SyncStatus::Synced { .. })));
+        assert_eq!(std::fs::read_dir(&history_dir).unwrap().count(), 3);
+
+        let tracker = std::sync::Arc::new(
+            crate::session::SessionTracker::new(&history_dir, provider.name(), options.format)
+                .await
+                .unwrap(),
+        );
+        let second =
+            crate::synchronizer::Synchronizer::new(provider, history_dir, tracker, options)
+                .sync_selected_paths(all_paths, false, None)
+                .await;
+        assert_eq!(second.len(), 3);
+        assert!(second
+            .iter()
+            .all(|(_, status)| *status == crate::synchronizer::SyncStatus::UpToDate));
     }
 
     #[tokio::test]

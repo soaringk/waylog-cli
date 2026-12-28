@@ -4,7 +4,9 @@ pub mod markdown;
 use crate::error::Result;
 use crate::providers::base::{AssistantOutput, ChatMessage, ChatSession, MessageRole};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 
 /// Representation one exported session is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,14 +52,52 @@ pub async fn read_header(path: &Path, format: ExportFormat) -> Result<ExportHead
     }
 }
 
-/// Write one session in the requested representation.
+/// Write one session in the requested representation via a same-directory temporary file
+/// and atomic rename so concurrent readers never observe partial exports.
 pub async fn write_session(
     path: &Path,
     session: &ChatSession,
     options: ExportOptions,
 ) -> Result<()> {
     let content = generate_session(session, options)?;
-    fs::write(path, content).await?;
+    atomic_write(path, content.as_bytes()).await
+}
+
+async fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("export");
+    let temp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".{file_name}.waylog-tmp-{}-{temp_id}",
+        std::process::id()
+    ));
+
+    let write_result = async {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .await?;
+        file.write_all(content).await?;
+        file.flush().await?;
+        drop(file);
+        fs::rename(&temp_path, path).await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path).await;
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -273,5 +313,46 @@ mod tests {
             [Entry::AssistantTurn(parts)] => assert_eq!(parts.len(), 2),
             other => panic!("expected one turn, got {} entries", other.len()),
         }
+    }
+
+    #[tokio::test]
+    async fn atomic_write_replaces_existing_file_and_cleans_up_temp_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("session.md");
+
+        let mut first = session([MessageRole::User]);
+        first.messages[0].content = "first version".to_string();
+        write_session(&target, &first, ExportOptions::default())
+            .await
+            .unwrap();
+        assert!(tokio::fs::read_to_string(&target)
+            .await
+            .unwrap()
+            .contains("first version"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let mut second = session([MessageRole::User]);
+        second.messages[0].content = "second version".to_string();
+        write_session(&target, &second, ExportOptions::default())
+            .await
+            .unwrap();
+        let updated = tokio::fs::read_to_string(&target).await.unwrap();
+        assert!(updated.contains("second version"));
+        assert!(!updated.contains("first version"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // Renaming over a directory fails and must clean up its temporary file.
+        let blocking_dir = dir.path().join("occupied.md");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        assert!(
+            write_session(&blocking_dir, &second, ExportOptions::default())
+                .await
+                .is_err()
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|name| name.contains(".waylog-tmp-")));
     }
 }

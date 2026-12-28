@@ -9,12 +9,12 @@
 - `--source` bypasses local session discovery, lets the provider select current native artifacts below the supplied directory, fails when it finds none, and uses the same incremental content comparison as local pulls (`--force` rewrites unchanged exports).
 - A native artifact may contain multiple independent sessions. Batch import expands all of them; explicit session selection exports only the matching ID and fails when absent.
 - Discovery searches the provider's complete history scope; storage date partitions describe session creation, not recent activity.
-- Session identity comes from native metadata or an identity-bearing native storage path. For replayed histories, use the recording's own first session metadata; embedded ancestor history must not redirect an export.
+- Session identity comes from native metadata or an identity-bearing native storage path. For replayed histories, use the recording's own first session metadata (preserving any distinct rollout continuation suffix such as `<root_id>_<fork_id>`); embedded ancestor history must not redirect an export.
 
 ## Parsing
 
 - Never fabricate content. Absent values stay `null`, timestamps never fall back to wall-clock time, and unreadable reasoning stays missing.
-- Ignore only an unterminated final JSONL record whose parse error is unexpected EOF; committed incomplete records and other corruption fail the session.
+- Skip isolated malformed JSONL lines and unterminated final EOF records with a warning; fail the session when a file has zero valid records and parse errors.
 - Replay provider-defined replacements, checkpoints, patches and rewinds before export. Do not sort surviving records by timestamp.
 - Reproduce provider text exactly. Add spacing around a record, never inside it; trailing whitespace can carry meaning.
 - Keep records in recorded order for every provider. Order is causal order: input arriving mid-turn must stay where it landed, or nothing explains why the assistant changed course.
@@ -31,7 +31,7 @@
 - A tool call and the result carrying its id are one step. Match a result by id, never by adjacency, because providers batch parallel calls. A record with no matching id stands alone in recorded order; which end of an exchange it holds is not recorded.
 - Message text can imitate Markdown headings, so never recover structure by matching them. Machine consumers use `--format json`.
 - Tool records are opt-in. Changing `--include-tool-calls` rewrites the affected export.
-- A pull writes only the path it derives for a session it processes, and replaces whatever occupies that path. It touches nothing else, including the other format's exports.
+- A pull writes only the path it derives for a session it processes, via a same-directory temporary file and atomic rename, replacing whatever occupies that path. It touches nothing else, including the other format's exports.
 - Each export carries its own sync state: Markdown in frontmatter, JSON in top-level fields. There is no second store.
 - Restoring that state requires an exact match on provider, session ID, and format. A file that does not match is another tool's, and adopting it would overwrite it.
 - A different message count means the export is stale; equal-count exports must also match the current rendered content. This catches edits, metadata changes and layout updates without a second state store or layout version.

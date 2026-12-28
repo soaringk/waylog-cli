@@ -143,9 +143,9 @@ Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按�
 
 Gemini 支持 JSON 快照和 JSONL 日志，按原记录顺序重放消息替换、完整检查点、局部修改及 rewind。如果旧 JSON 快照与对应的新 JSONL 日志共存，发现阶段会在迁移尚未完成时保留更完整的旧快照；新日志中明确的修改或 rewind 则以日志为准，即使消息变少。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。子 Agent 会话不会混入主会话。
 
-JSONL 解析器只忽略没有换行结尾、尚未写完整的最后一条 JSON 记录。其他损坏会使该会话导出失败，并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
+JSONL 解析器遇到孤立损坏行或没有换行结尾的未写完尾行时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
-Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，未记录项目路径时保持为空。CLI 的 `history.jsonl` 或最近会话缓存可补充项目路径，项目映射缺失或不可读均不会阻止正文导出。
+Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话；未记录项目路径时保持为空。CLI 的 `history.jsonl` 或最近会话缓存可补充项目路径，项目映射缺失或不可读均不会阻止正文导出。
 
 收集 Antigravity 历史时，需保留产品目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构。需要项目路径时，同时保留与 `brain/` 同级的 `history.jsonl` 或缓存。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
 

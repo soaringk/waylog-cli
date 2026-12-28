@@ -4,10 +4,12 @@ use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -64,13 +66,17 @@ impl Provider for AntigravityProvider {
         }
 
         let _ = project_path;
+        let subagents = Self::subagent_conversation_ids(&data_dir);
         let mut conversation_ids = HashSet::new();
         let brain = data_dir.join("brain");
         if brain.is_dir() {
             let mut entries = fs::read_dir(brain).await?;
             while let Some(entry) = entries.next_entry().await? {
                 if entry.file_type().await?.is_dir() {
-                    conversation_ids.insert(entry.file_name().to_string_lossy().into_owned());
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    if !subagents.contains(&id) {
+                        conversation_ids.insert(id);
+                    }
                 }
             }
         }
@@ -134,15 +140,29 @@ impl Provider for AntigravityProvider {
     }
 
     async fn select_source_paths(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+        let mut subagent_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         Ok(paths
             .iter()
             .filter(|path| {
-                path.file_name()
+                let is_preferred = path
+                    .file_name()
                     .is_some_and(|name| name == "transcript_full.jsonl")
                     || (path
                         .file_name()
                         .is_some_and(|name| name == "transcript.jsonl")
-                        && !paths.contains(&path.with_file_name("transcript_full.jsonl")))
+                        && !paths.contains(&path.with_file_name("transcript_full.jsonl")));
+                if !is_preferred {
+                    return false;
+                }
+                if let Some((session_id, data_dir)) = transcript_location(path) {
+                    let subagents = subagent_cache
+                        .entry(data_dir.to_path_buf())
+                        .or_insert_with(|| Self::subagent_conversation_ids(data_dir));
+                    if subagents.contains(session_id) {
+                        return false;
+                    }
+                }
+                true
             })
             .cloned()
             .collect())
@@ -154,6 +174,106 @@ impl Provider for AntigravityProvider {
 }
 
 impl AntigravityProvider {
+    fn subagent_conversation_ids(data_dir: &Path) -> HashSet<String> {
+        let db_path = data_dir.join("conversation_summaries.db");
+        if !db_path.is_file() {
+            return HashSet::new();
+        }
+        match Self::read_subagent_conversation_ids(&db_path) {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %db_path.display(),
+                    "Could not read Antigravity subagent metadata"
+                );
+                HashSet::new()
+            }
+        }
+    }
+
+    fn read_subagent_conversation_ids(
+        db_path: &Path,
+    ) -> std::result::Result<HashSet<String>, rusqlite::Error> {
+        let connection = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+
+        let mut subagents = HashSet::new();
+        let has_table = |name: &str| -> std::result::Result<bool, rusqlite::Error> {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get(0),
+            )
+        };
+
+        if has_table("conversation_summaries")? {
+            let mut columns_query =
+                connection.prepare("PRAGMA table_info(conversation_summaries)")?;
+            let columns: HashSet<String> = columns_query
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+
+            let mut predicates = Vec::new();
+            if columns.contains("parent_conversation_id") {
+                predicates
+                    .push("(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')");
+            }
+            if columns.contains("nesting_depth") {
+                predicates.push("(nesting_depth > 0)");
+            }
+            if columns.contains("non_top_level") {
+                predicates.push("(non_top_level != 0)");
+            }
+            if columns.contains("spawner_conversation_id") {
+                predicates.push(
+                    "(spawner_conversation_id IS NOT NULL AND spawner_conversation_id != '')",
+                );
+            }
+
+            if !predicates.is_empty() && columns.contains("conversation_id") {
+                let sql = format!(
+                    "SELECT conversation_id FROM conversation_summaries WHERE {}",
+                    predicates.join(" OR ")
+                );
+                let mut query = connection.prepare(&sql)?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                for id in rows {
+                    let id = id?;
+                    if !id.is_empty() {
+                        subagents.insert(id);
+                    }
+                }
+            }
+        }
+
+        if has_table("conversation_parents")? {
+            let mut columns_query =
+                connection.prepare("PRAGMA table_info(conversation_parents)")?;
+            let columns: HashSet<String> = columns_query
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+            if columns.contains("conversation_id") && columns.contains("parent_id") {
+                let mut query = connection.prepare(
+                    "SELECT conversation_id FROM conversation_parents \
+                     WHERE parent_id IS NOT NULL AND parent_id != ''",
+                )?;
+                let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                for id in rows {
+                    let id = id?;
+                    if !id.is_empty() {
+                        subagents.insert(id);
+                    }
+                }
+            }
+        }
+
+        Ok(subagents)
+    }
+
     async fn project_path_for_conversation(
         data_dir: &Path,
         conversation_id: &str,
@@ -584,5 +704,99 @@ mod tests {
         assert!(sessions
             .iter()
             .any(|path| path.ends_with("transcript_full.jsonl")));
+    }
+
+    #[tokio::test]
+    async fn skips_child_subagent_conversations_recorded_in_metadata_db() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        let create_transcript = |id: &str| {
+            let logs = data_dir
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript_full.jsonl");
+            std::fs::write(
+                &path,
+                r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hello"}"#,
+            )
+            .unwrap();
+            path
+        };
+
+        let top_level = create_transcript("top-level");
+        let child_by_parent = create_transcript("child-by-parent");
+        let child_by_depth = create_transcript("child-by-depth");
+        let child_by_flag = create_transcript("child-by-flag");
+        let child_by_spawner = create_transcript("child-by-spawner");
+        let child_in_parents_table = create_transcript("child-in-parents-table");
+
+        let db_path = data_dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                non_top_level NUMERIC NOT NULL DEFAULT 0,
+                spawner_conversation_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO conversation_summaries VALUES ('top-level', '', 0, 0, '');
+            INSERT INTO conversation_summaries VALUES ('child-by-parent', 'top-level', 0, 0, '');
+            INSERT INTO conversation_summaries VALUES ('child-by-depth', '', 1, 0, '');
+            INSERT INTO conversation_summaries VALUES ('child-by-flag', '', 0, 1, '');
+            INSERT INTO conversation_summaries VALUES ('child-by-spawner', '', 0, 0, 'top-level');
+            INSERT INTO conversation_parents VALUES ('child-in-parents-table', 'top-level');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = std::fs::read(&db_path).unwrap();
+        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
+        let discovered = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(discovered, vec![top_level.clone()]);
+
+        let selected = provider
+            .select_source_paths(vec![
+                top_level.clone(),
+                child_by_parent,
+                child_by_depth,
+                child_by_flag,
+                child_by_spawner,
+                child_in_parents_table,
+            ])
+            .await
+            .unwrap();
+        assert_eq!(selected, vec![top_level]);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn unreadable_metadata_db_does_not_block_discovery() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        let logs = data_dir.join("brain/top-level/.system_generated/logs");
+        fs::create_dir_all(&logs).await.unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        fs::write(
+            &transcript,
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hello"}"#,
+        )
+        .await
+        .unwrap();
+        fs::write(data_dir.join("conversation_summaries.db"), "not sqlite")
+            .await
+            .unwrap();
+
+        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
+        assert_eq!(
+            provider.get_all_local_sessions().await.unwrap(),
+            vec![transcript]
+        );
     }
 }
