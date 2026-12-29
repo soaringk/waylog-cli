@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "waylog"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "chrono",

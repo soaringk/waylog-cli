@@ -2,6 +2,13 @@
 
 User-facing features and critical fixes are documented here from version 0.3.0 onward.
 
+## [0.6.1] - 2026-12-29
+
+### Fixed
+
+- Antigravity (`antigravity`, `antigravity-2`, `antigravity-ide`): parse `GENERIC` tool execution results and error states (`exit_code`, `error`, `status`) and pair them in FIFO order with `PLANNER_RESPONSE.tool_calls` under `--include-tool-calls` without fabricating `tool_call_id` (matching JSON and Markdown export semantics across all providers).
+- WorkBuddy: normalize `callId` to `call_id` on `function_call` / `function_call_result` items so tool calls pair reliably even when an item also carries a separate `id`.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -126,5 +133,6 @@ This release changes the export layout. Sessions whose message count changes are
 [0.3.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.1
 [0.3.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.0
 
+[0.6.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.1
 [0.6.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.0
 [0.5.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.5.0
