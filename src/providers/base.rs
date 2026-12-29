@@ -75,6 +75,10 @@ pub struct MessageMetadata {
     /// Provider call ID used to group a tool request with its response
     pub tool_call_id: Option<String>,
 
+    /// Internal pairing key for providers whose tool results correlate by order
+    /// rather than carrying a native call ID (never exported as `tool_call_id`).
+    pub(crate) tool_pair_id: Option<u64>,
+
     /// Structured tool invocation/result fields extracted from the native payload
     pub tool: Option<ToolMetadata>,
 
@@ -434,9 +438,11 @@ fn join_pure_text_blocks(items: &[Value]) -> Option<String> {
 }
 
 pub(crate) fn status_is_error(status: &str) -> Option<bool> {
-    match status {
-        "error" | "failed" | "cancelled" | "canceled" | "aborted" | "rejected" => Some(true),
-        "completed" | "success" => Some(false),
+    match status.to_ascii_lowercase().as_str() {
+        "error" | "failed" | "cancelled" | "canceled" | "aborted" | "rejected" | "invalid" => {
+            Some(true)
+        }
+        "completed" | "success" | "done" => Some(false),
         _ => None,
     }
 }
@@ -1004,6 +1010,12 @@ mod tests {
                 is_error: None,
             })
         );
+
+        assert_eq!(status_is_error("DONE"), Some(false));
+        assert_eq!(status_is_error("ERROR"), Some(true));
+        assert_eq!(status_is_error("CANCELED"), Some(true));
+        assert_eq!(status_is_error("INVALID"), Some(true));
+        assert_eq!(status_is_error("RUNNING"), None);
 
         let qoder_call = ChatMessage::tool(
             None,

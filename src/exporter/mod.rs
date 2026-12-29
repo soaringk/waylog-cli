@@ -162,23 +162,36 @@ pub(crate) fn entries(session: &ChatSession, include_tool_calls: bool) -> Vec<En
 }
 
 /// Add one record of model output to the turn being built. A tool result joins the call
-/// that carries the same id; without a matching id a record stands on its own, in the
-/// order it was recorded, because nothing links it to a call.
+/// that carries the same native id or internal pairing key; without a match a record
+/// stands on its own, in the order it was recorded.
 fn push_output<'a>(parts: &mut Vec<Part<'a>>, message: &'a ChatMessage) {
-    if message.role == MessageRole::Assistant(AssistantOutput::Tool) {
-        if let Some(call_id) = message.metadata.tool_call_id.as_deref() {
-            let call = parts.iter_mut().find(|part| {
-                part.len() == 1
-                    && part[0].role == MessageRole::Assistant(AssistantOutput::Tool)
-                    && part[0].metadata.tool_call_id.as_deref() == Some(call_id)
-            });
-            if let Some(call) = call {
-                call.push(message);
-                return;
-            }
+    if message.role == MessageRole::Assistant(AssistantOutput::Tool)
+        && (message.metadata.tool_call_id.is_some() || message.metadata.tool_pair_id.is_some())
+    {
+        let call = parts.iter_mut().find(|part| {
+            part.len() == 1
+                && part[0].role == MessageRole::Assistant(AssistantOutput::Tool)
+                && same_tool_exchange(part[0], message)
+        });
+        if let Some(call) = call {
+            call.push(message);
+            return;
         }
     }
     parts.push(vec![message]);
+}
+
+fn same_tool_exchange(call: &ChatMessage, candidate: &ChatMessage) -> bool {
+    if call.metadata.tool_pair_id.is_some() || candidate.metadata.tool_pair_id.is_some() {
+        return call.metadata.tool_pair_id == candidate.metadata.tool_pair_id;
+    }
+    matches!(
+        (
+            call.metadata.tool_call_id.as_deref(),
+            candidate.metadata.tool_call_id.as_deref(),
+        ),
+        (Some(a), Some(b)) if a == b
+    )
 }
 
 #[cfg(test)]
@@ -266,6 +279,42 @@ mod tests {
                 vec!["call a", "result a"],
                 vec!["unanswered call b"],
                 vec!["late record reusing id a"],
+            ]
+        );
+    }
+
+    #[test]
+    fn internal_tool_pair_id_pairs_idless_calls_and_isolates_asymmetric_or_duplicate_call_ids() {
+        let mut call_1 = tool(None, "call 1");
+        call_1.metadata.tool_pair_id = Some(1);
+        let mut call_2 = tool(Some("dup"), "call 2");
+        call_2.metadata.tool_pair_id = Some(2);
+        let mut result_1 = tool(None, "result 1");
+        result_1.metadata.tool_pair_id = Some(1);
+        // Asymmetric tool_pair_id (None vs Some(2)) must NOT fall through to matching tool_call_id.
+        let orphan_same_call_id = tool(Some("dup"), "orphan dup");
+        let mut call_3 = tool(Some("dup"), "call 3");
+        call_3.metadata.tool_pair_id = Some(3);
+        let mut result_3 = tool(Some("dup"), "result 3");
+        result_3.metadata.tool_pair_id = Some(3);
+
+        let mut session = session([MessageRole::User]);
+        session.messages.extend([
+            call_1,
+            call_2,
+            result_1,
+            orphan_same_call_id,
+            call_3,
+            result_3,
+        ]);
+
+        assert_eq!(
+            steps(&session),
+            vec![
+                vec!["call 1", "result 1"],
+                vec!["call 2"],
+                vec!["orphan dup"],
+                vec!["call 3", "result 3"],
             ]
         );
     }

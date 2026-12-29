@@ -1445,6 +1445,14 @@ fn recursive_pull_under_hidden_ancestor_matches_all_providers_with_structured_to
                 "content": "Checking.",
                 "tool_calls": [{"name": "run_command", "args": {"CommandLine": "uptime"}}]
             }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "exit_code": 0,
+                "created_at": "2026-12-20T01:00:02Z",
+                "content": "up 5 days"
+            }),
         ]
         .iter()
         .map(serde_json::Value::to_string)
@@ -1640,8 +1648,8 @@ fn recursive_pull_under_hidden_ancestor_matches_all_providers_with_structured_to
         ag_tool["arguments"],
         serde_json::json!({"CommandLine": "uptime"})
     );
-    assert_eq!(ag_tool["result"], serde_json::Value::Null);
-    assert_eq!(ag_tool["is_error"], serde_json::Value::Null);
+    assert_eq!(ag_tool["result"], "up 5 days");
+    assert_eq!(ag_tool["is_error"], false);
     assert_eq!(ag_tool["tool_call_id"], serde_json::Value::Null);
 
     let codex_doc = by_provider("codex");

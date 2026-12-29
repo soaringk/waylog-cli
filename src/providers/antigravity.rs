@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -146,10 +146,10 @@ impl Provider for AntigravityProvider {
         let mut records = JsonlReader::open(file_path).await?;
 
         let mut messages = Vec::new();
+        let mut pending_tools = VecDeque::new();
+        let mut next_pair_id = 0u64;
         while let Some(event) = records.next::<AntigravityEvent>().await? {
-            for message in event.into_chat_messages() {
-                messages.push(message);
-            }
+            event.push_chat_messages(&mut messages, &mut pending_tools, &mut next_pair_id);
         }
 
         let (started_at, updated_at) = message_time_range(&messages);
@@ -578,88 +578,163 @@ struct AntigravityEvent {
     event_type: String,
     #[serde(default)]
     source: String,
+    status: Option<String>,
     created_at: Option<String>,
     model: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
+    exit_code: Option<i64>,
+    error: Option<Value>,
     content: Option<String>,
     thinking: Option<String>,
     tool_calls: Option<Vec<Value>>,
 }
 
-impl AntigravityEvent {
-    fn into_chat_messages(self) -> Vec<ChatMessage> {
-        let role = match (self.event_type.as_str(), self.source.as_str()) {
-            ("USER_INPUT", "USER_EXPLICIT") => MessageRole::User,
-            ("PLANNER_RESPONSE", "MODEL") => MessageRole::Assistant(AssistantOutput::Message),
-            _ => return Vec::new(),
-        };
+struct PendingToolCall {
+    pair_id: u64,
+    call_id: Option<String>,
+    model: Option<String>,
+}
 
-        let is_assistant = matches!(role, MessageRole::Assistant(_));
-        let model = is_assistant
-            .then_some(self.model)
-            .flatten()
-            .filter(|m| !m.is_empty());
-        let tokens = is_assistant
-            .then(|| {
-                TokenUsage::non_zero(
+impl AntigravityEvent {
+    #[cfg(test)]
+    fn into_chat_messages(self) -> Vec<ChatMessage> {
+        let mut messages = Vec::new();
+        let mut pending = VecDeque::new();
+        let mut next_pair_id = 0;
+        self.push_chat_messages(&mut messages, &mut pending, &mut next_pair_id);
+        messages
+    }
+
+    fn push_chat_messages(
+        self,
+        out: &mut Vec<ChatMessage>,
+        pending_tools: &mut VecDeque<PendingToolCall>,
+        next_pair_id: &mut u64,
+    ) {
+        let timestamp = self.created_at.as_deref().and_then(parse_rfc3339);
+        match (self.event_type.as_str(), self.source.as_str()) {
+            ("USER_INPUT", "USER_EXPLICIT") => {
+                pending_tools.clear();
+                let content = user_request_text(self.content.unwrap_or_default());
+                if !content.trim().is_empty() {
+                    out.push(ChatMessage {
+                        timestamp,
+                        role: MessageRole::User,
+                        content,
+                        metadata: MessageMetadata::default(),
+                    });
+                }
+            }
+            ("PLANNER_RESPONSE", "MODEL") => {
+                pending_tools.clear();
+                let model = self.model.filter(|m| !m.is_empty());
+                let tokens = TokenUsage::non_zero(
                     self.input_tokens.unwrap_or(0),
                     self.output_tokens.unwrap_or(0),
                     self.cache_read_tokens.unwrap_or(0),
-                )
-            })
-            .flatten();
+                );
+                let content = self.content.unwrap_or_default();
+                let thinking = self.thinking.filter(|text| !text.trim().is_empty());
+                let tool_calls = self.tool_calls.unwrap_or_default();
+                let tool_names = tool_calls
+                    .iter()
+                    .filter_map(|call| call.get("name").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect();
 
-        let content = self.content.unwrap_or_default();
-        let content = if role == MessageRole::User {
-            user_request_text(content)
-        } else {
-            content
-        };
-        let timestamp = self.created_at.as_deref().and_then(parse_rfc3339);
-        let thinking = self.thinking.filter(|text| !text.trim().is_empty());
-
-        let tool_calls = self.tool_calls.unwrap_or_default();
-        let tool_names = tool_calls
-            .iter()
-            .filter_map(|call| call.get("name").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        let mut messages = Vec::new();
-        if !content.trim().is_empty() {
-            messages.push(ChatMessage {
-                timestamp,
-                role,
-                content,
-                metadata: MessageMetadata {
-                    tool_calls: tool_names,
-                    thoughts: thinking.clone().into_iter().collect(),
-                    ..Default::default()
-                },
-            });
-        }
-        if messages.is_empty() {
-            if let Some(thinking) = thinking {
-                messages.push(ChatMessage::reasoning(timestamp, thinking));
-            }
-        }
-        messages.extend(
-            tool_calls
-                .into_iter()
-                .map(|call| ChatMessage::tool(timestamp, call)),
-        );
-        if is_assistant {
-            if let Some(model) = model {
-                for message in &mut messages {
-                    message.metadata.model = Some(model.clone());
+                let mut emitted = Vec::new();
+                if !content.trim().is_empty() {
+                    emitted.push(ChatMessage {
+                        timestamp,
+                        role: MessageRole::Assistant(AssistantOutput::Message),
+                        content,
+                        metadata: MessageMetadata {
+                            tool_calls: tool_names,
+                            thoughts: thinking.clone().into_iter().collect(),
+                            ..Default::default()
+                        },
+                    });
                 }
+                if emitted.is_empty() {
+                    if let Some(thinking) = thinking {
+                        emitted.push(ChatMessage::reasoning(timestamp, thinking));
+                    }
+                }
+                for call in tool_calls {
+                    *next_pair_id += 1;
+                    let pair_id = *next_pair_id;
+                    let mut tool = ChatMessage::tool(timestamp, call);
+                    tool.metadata.tool_pair_id = Some(pair_id);
+                    pending_tools.push_back(PendingToolCall {
+                        pair_id,
+                        call_id: tool.metadata.tool_call_id.clone(),
+                        model: model.clone(),
+                    });
+                    emitted.push(tool);
+                }
+                if let Some(model) = model {
+                    for message in &mut emitted {
+                        message.metadata.model = Some(model.clone());
+                    }
+                }
+                if let Some(first) = emitted.first_mut() {
+                    first.metadata.tokens = tokens;
+                }
+                out.extend(emitted);
             }
-            if let Some(first) = messages.first_mut() {
-                first.metadata.tokens = tokens;
+            ("GENERIC", "MODEL") => {
+                let pending = pending_tools.pop_front();
+                let error_text = self.error.as_ref().and_then(|value| match value {
+                    Value::Null | Value::Bool(false) => None,
+                    Value::String(text) if text.trim().is_empty() => None,
+                    Value::String(text) => Some(text.clone()),
+                    other => Some(other.to_string()),
+                });
+                let is_error = if self.exit_code.is_some_and(|code| code != 0)
+                    || error_text.is_some()
+                {
+                    Some(true)
+                } else if let Some(status_err) = self.status.as_deref().and_then(status_is_error) {
+                    Some(status_err)
+                } else if self.exit_code == Some(0)
+                    && self.status.as_deref().is_none_or(str::is_empty)
+                {
+                    Some(false)
+                } else {
+                    None
+                };
+                let result_text = match self.content {
+                    Some(text) if !text.trim().is_empty() => Some(text),
+                    blank_or_none => error_text.or(blank_or_none),
+                };
+                if is_error.is_none() && result_text.as_deref().is_none_or(str::is_empty) {
+                    return;
+                }
+                let mut payload = serde_json::Map::new();
+                payload.insert("type".into(), Value::String("tool_result".into()));
+                if let Some(text) = result_text {
+                    payload.insert("content".into(), Value::String(text));
+                } else if let Some(status) = self.status.filter(|s| !s.is_empty()) {
+                    payload.insert("status".into(), Value::String(status));
+                }
+                if let Some(is_error) = is_error {
+                    payload.insert("is_error".into(), Value::Bool(is_error));
+                }
+                let mut tool_result = ChatMessage::tool(timestamp, Value::Object(payload));
+                if let Some(pending) = pending {
+                    tool_result.metadata.tool_pair_id = Some(pending.pair_id);
+                    tool_result.metadata.tool_call_id = pending.call_id;
+                    tool_result.metadata.model = pending.model;
+                }
+                out.push(tool_result);
             }
+            ("ERROR_MESSAGE", _) => {
+                pending_tools.clear();
+            }
+            _ => {}
         }
-        messages
     }
 }
 
@@ -1212,5 +1287,254 @@ mod tests {
             fts_session.project_path,
             PathBuf::from("/Users/cody/fts-repo")
         );
+    }
+
+    #[tokio::test]
+    async fn pairs_generic_tool_results_and_error_states_in_json_and_markdown() {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        let logs = data_dir.join("brain/tools-session/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": "2026-12-20T01:00:00Z",
+                "content": "run checks"
+            }),
+            // Parallel batch: run_command (exit 0) + read_file (ERROR)
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-20T01:00:01Z",
+                "model": "gemini-4",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "echo ok"}},
+                    {"name": "read_file", "args": {"Path": "missing.rs"}}
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "exit_code": 0,
+                "created_at": "2026-12-20T01:00:02Z",
+                "content": "Command exited with code 0.\nok"
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "ERROR",
+                "error": "file does not exist",
+                "created_at": "2026-12-20T01:00:03Z",
+                "content": "Encountered error in step execution: file does not exist"
+            }),
+            // DONE with non-zero exit_code + RUNNING + CANCELED + INVALID (empty content -> error fallback)
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-20T01:00:04Z",
+                "model": "gemini-4",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "false"}},
+                    {"name": "run_command", "args": {"CommandLine": "sleep 60"}},
+                    {"name": "run_command", "args": {"CommandLine": "canceled"}},
+                    {"name": "bad_tool", "args": {}}
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "exit_code": 1,
+                "created_at": "2026-12-20T01:00:05Z",
+                "content": "Command exited with code 1."
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "created_at": "2026-12-20T01:00:06Z",
+                "content": "Tool is running as a background task with task id: t-1"
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "CANCELED",
+                "created_at": "2026-12-20T01:00:07Z",
+                "content": "Step was canceled"
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "INVALID",
+                "error": "unknown tool: bad_tool",
+                "created_at": "2026-12-20T01:00:08Z",
+                "content": "  \n"
+            }),
+            // ERROR_MESSAGE clears pending_tools even when a stray GENERIC follows directly
+            // without an intervening PLANNER_RESPONSE.
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-20T01:00:09Z",
+                "tool_calls": [{"name": "interrupted_call", "args": {}}]
+            }),
+            serde_json::json!({
+                "type": "ERROR_MESSAGE",
+                "source": "SYSTEM",
+                "created_at": "2026-12-20T01:00:10Z",
+                "content": "retry"
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "created_at": "2026-12-20T01:00:10Z",
+                "content": "orphan output"
+            }),
+            // Edge cases: native id preserved, error: false is not an error, RUNNING with
+            // empty content + proto3 exit_code: 0 is skipped (does not fabricate is_error: false),
+            // and content-less DONE avoids leaking synthetic wrapper keys into Markdown.
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-20T01:00:11Z",
+                "content": "Final check",
+                "tool_calls": [
+                    {"id": "native-1", "name": "final_tool", "args": {"k": 1}},
+                    {"name": "bg_noop", "args": {}},
+                    {"name": "done_no_content", "args": {}}
+                ]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "error": false,
+                "exit_code": 0,
+                "created_at": "2026-12-20T01:00:12Z",
+                "content": "final result"
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "exit_code": 0,
+                "created_at": "2026-12-20T01:00:13Z",
+                "content": ""
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "created_at": "2026-12-20T01:00:14Z"
+            }),
+        ];
+        std::fs::write(
+            &transcript,
+            events
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
+        let session = provider.parse_session(&transcript).await.unwrap();
+
+        // JSON with --include-tool-calls pairs every GENERIC with its corresponding tool call
+        // without fabricating tool_call_id.
+        let json_doc: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&session, true).unwrap())
+                .unwrap();
+        let parts = json_doc["turns"][1]["parts"].as_array().unwrap();
+        let tools: Vec<&Value> = parts.iter().filter(|p| p["kind"] == "tool").collect();
+        assert_eq!(tools.len(), 11);
+
+        assert_eq!(tools[0]["tool_name"], "run_command");
+        assert_eq!(tools[0]["result"], "Command exited with code 0.\nok");
+        assert_eq!(tools[0]["is_error"], false);
+        assert_eq!(tools[0]["tool_call_id"], Value::Null);
+
+        assert_eq!(tools[1]["tool_name"], "read_file");
+        assert_eq!(
+            tools[1]["result"],
+            "Encountered error in step execution: file does not exist"
+        );
+        assert_eq!(tools[1]["is_error"], true);
+        assert_eq!(tools[1]["tool_call_id"], Value::Null);
+
+        assert_eq!(tools[2]["tool_name"], "run_command");
+        assert_eq!(tools[2]["result"], "Command exited with code 1.");
+        assert_eq!(tools[2]["is_error"], true);
+
+        assert_eq!(tools[3]["tool_name"], "run_command");
+        assert_eq!(
+            tools[3]["result"],
+            "Tool is running as a background task with task id: t-1"
+        );
+        assert_eq!(tools[3]["is_error"], Value::Null);
+
+        assert_eq!(tools[4]["tool_name"], "run_command");
+        assert_eq!(tools[4]["result"], "Step was canceled");
+        assert_eq!(tools[4]["is_error"], true);
+
+        assert_eq!(tools[5]["tool_name"], "bad_tool");
+        assert_eq!(tools[5]["result"], "unknown tool: bad_tool");
+        assert_eq!(tools[5]["is_error"], true);
+
+        assert_eq!(tools[6]["tool_name"], "interrupted_call");
+        assert_eq!(tools[6]["result"], Value::Null);
+        assert_eq!(tools[6]["is_error"], Value::Null);
+
+        // Orphan GENERIC after ERROR_MESSAGE stands alone without stealing interrupted_call.
+        assert_eq!(tools[7]["tool_name"], Value::Null);
+        assert_eq!(tools[7]["result"], "orphan output");
+        assert_eq!(tools[7]["is_error"], false);
+
+        assert_eq!(tools[8]["tool_name"], "final_tool");
+        assert_eq!(tools[8]["result"], "final result");
+        assert_eq!(tools[8]["is_error"], false);
+        assert_eq!(tools[8]["tool_call_id"], "native-1");
+
+        // RUNNING with empty content & exit_code: 0 is skipped (does not fabricate result/is_error).
+        assert_eq!(tools[9]["tool_name"], "bg_noop");
+        assert_eq!(tools[9]["result"], Value::Null);
+        assert_eq!(tools[9]["is_error"], Value::Null);
+
+        // Content-less DONE keeps result null and is_error false without leaking tool_result wrapper.
+        assert_eq!(tools[10]["tool_name"], "done_no_content");
+        assert_eq!(tools[10]["result"], Value::Null);
+        assert_eq!(tools[10]["is_error"], false);
+
+        // Markdown with --include-tool-calls groups each call + result into one Tool section.
+        let md_with_tools = crate::exporter::markdown::generate(&session, true);
+        assert_eq!(md_with_tools.matches("### 🛠️ Tool").count(), 11);
+        assert!(md_with_tools.contains("Command exited with code 0.\nok"));
+        assert!(md_with_tools.contains("\"is_error\": true"));
+        assert!(md_with_tools.contains("final result"));
+        assert!(!md_with_tools.contains("\"type\": \"tool_result\""));
+
+        // Default export (include_tool_calls = false) omits both calls and GENERIC results.
+        let json_no_tools: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&session, false).unwrap())
+                .unwrap();
+        assert_eq!(json_no_tools["message_count"], 2);
+        assert_eq!(
+            json_no_tools["turns"][1]["parts"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            json_no_tools["turns"][1]["parts"][0]["content"],
+            "Final check"
+        );
+        assert_eq!(json_doc["updated_at"], "2026-12-20T01:00:14+00:00");
+        assert_eq!(json_no_tools["updated_at"], "2026-12-20T01:00:14+00:00");
+        let md_no_tools = crate::exporter::markdown::generate(&session, false);
+        assert!(!md_no_tools.contains("### 🛠️ Tool"));
+        assert!(!md_no_tools.contains("final result"));
     }
 }

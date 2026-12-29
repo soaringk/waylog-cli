@@ -176,7 +176,7 @@ impl Provider for WorkBuddyProvider {
         let mut messages = Vec::new();
         let mut current_model: Option<String> = None;
 
-        while let Some(item) = records.next::<Value>().await? {
+        while let Some(mut item) = records.next::<Value>().await? {
             if session_id.is_empty() {
                 if let Some(id) = item
                     .get("sessionId")
@@ -240,6 +240,11 @@ impl Provider for WorkBuddyProvider {
                     }
                 }
                 _ if is_tool_payload(&item) => {
+                    if let Some(obj) = item.as_object_mut() {
+                        if let Some(call_id) = obj.remove("callId") {
+                            obj.entry("call_id").or_insert(call_id);
+                        }
+                    }
                     let mut record = ChatMessage::tool(timestamp, item);
                     record.metadata.model = current_model.clone();
                     messages.push(record);
@@ -490,17 +495,19 @@ mod tests {
             }),
             json!({
                 "type": "function_call",
+                "id": "item_1",
                 "sessionId": active_id,
                 "timestamp": 1_780_000_002_000_i64,
-                "call_id": "fc_1",
+                "callId": "fc_1",
                 "name": "read_file",
                 "arguments": "{\"path\":\"q4.md\"}"
             }),
             json!({
                 "type": "function_call_result",
+                "id": "item_2",
                 "sessionId": active_id,
                 "timestamp": 1_780_000_003_000_i64,
-                "call_id": "fc_1",
+                "callId": "fc_1",
                 "output": "Revenue grew 20%."
             }),
             json!({
