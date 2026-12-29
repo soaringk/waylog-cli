@@ -2,6 +2,29 @@
 
 User-facing features and critical fixes are documented here from version 0.3.0 onward.
 
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- Added `pi`, `cursor-cli`, and `workbuddy` providers (including Pi tree active-branch replay, Cursor CLI `store.db` compaction chain stitching and `<user_query>`/`<timestamp>` parsing, and WorkBuddy soft-delete filtering and `<system-reminder>` stripping).
+- Added unified structured tool metadata fields (`tool_name`, `arguments`, `result`, `is_error`, `tool_call_id`) to `--format json` tool parts across all providers.
+- Added consistent `--include-subagents` support across all subagent-aware providers (`antigravity*`, `codex`, `cursor`, `cursor-cli`, `dsh`, `gemini`, `grok`, `opencode`), plus independent `--include-auto-reviews` filtering for Codex automated review rollouts.
+
+### Changed
+
+- Consolidated read-only WAL-aware SQLite opening (`providers/sqlite.rs`), byte-level resilient JSONL reading/probing (`providers/jsonl.rs`), active-branch selection (`select_active_branch_indices`), and shared token/status/tag/protobuf helpers into SSOT modules.
+- Simplified Codex parsing to `response_item` SSOT (with `compacted.replacement_history` fallback) and omitted invisible harness scaffolding (`developer` messages and injected `user` wrappers) across Codex, DSH, and WorkBuddy so exports match human-visible conversations.
+- Unified Claude/Qoder/Pi tree-structured JSONL transcripts on single active linear branch replay in append-only file order, preserving pure linear histories, post-`active-leaf` appends, and dangling-parent prefixes.
+
+### Fixed
+
+- Cursor: added `_v: 18` chunked `composerConvHeaders` support, avoided wiping bubbles on empty inline headers, added `isSubagent` filtering in `find_session`, and fixed numeric chunk ordering.
+- Antigravity: preserved `model` and token usage on `PLANNER_RESPONSE`, resolved workspace paths from `conversation_summaries.db` (`workspace_uris`, protobuf `raw_summary`, `conversations_fts`), and eliminated redundant per-session metadata DB opens.
+- Claude / Qoder / QoderWork: deduplicated streaming usage by `message.id`, preserved model/tokens on thinking/tool-only events, supported `CLAUDE_CONFIG_DIR` and `~/.config/claude/projects/`, and fixed single-pass `find_session` with sidechain checks.
+- Gemini: completed `$patch` replay for tool statuses/thoughts/tokens/model/displayContent, switched `.jsonl` subagent discovery to lightweight header probing, and simplified `.json`/`.jsonl` selection.
+- DSH / Grok / OpenCode: streamed DSH discovery headers instead of full `.zstd` decompression, fixed DSH range surface replacement, coalesced multi-update ACP `tool_call_update` records in Grok, and filtered `parent_id` subagents in OpenCode.
+- JSONL / JSON export: tolerated isolated malformed lines and truncated multibyte UTF-8 at EOF with a warning while failing zero-valid-record files, and kept paired empty tool results as `null`.
+
 ## [0.5.0] - 2026-10-12
 
 ### Removed
@@ -103,4 +126,5 @@ This release changes the export layout. Sessions whose message count changes are
 [0.3.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.1
 [0.3.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.0
 
+[0.6.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.0
 [0.5.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.5.0
