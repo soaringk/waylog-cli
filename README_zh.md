@@ -106,9 +106,9 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 
 记录保持 provider 写入的顺序，也就是因果顺序：助手工作期间发来的输入会出现在两个 assistant 轮次之间，而不会被并入前一条。要读助手说过的话，取所有 `kind` 为 `message` 的 `parts`。
 
-一个 `tool` part 就是一次完整交互：`content` 是调用，`result` 是它的返回，两者通过 `tool_call_id` 匹配。provider 会把并行调用成批写入，因此结果按 id 匹配，而不按位置匹配。没有匹配 id 的 tool 记录单独成为一个 part，按记录顺序排列，因为没有任何信息能把它关联到某次调用。`message_count` 统计 provider 写下的记录数，因此一次配对的交互计为两条。
+一个 `tool` part 就是一次完整交互：保留可读的 `content`，并在顶层统一提供 `tool_name`、`arguments`、`result`、`is_error`、`tool_call_id` 五个结构化字段，通过 `tool_call_id` 配对调用与结果。provider 会把并行调用成批写入，因此结果按 id 匹配，而不按位置匹配。没有匹配 id 的 tool 记录单独成为一个 part，按记录顺序排列，因为没有任何信息能把它关联到某次调用。`message_count` 统计 provider 写下的记录数，因此一次配对的交互计为两条。
 
-不要靠匹配 Markdown 标题来还原结构：消息正文里可能出现与标题完全相同的行，因此从 Markdown 抽取本质上只能是近似的，这正是 `--format json` 存在的原因。缺失的值保持 `null`；`result`、`model`、`tokens`、`tool_call_id`、`tool_calls`、`thoughts` 只在 provider 确实记录时出现。
+不要靠匹配 Markdown 标题来还原结构：消息正文里可能出现与标题完全相同的行，因此从 Markdown 抽取本质上只能是近似的，这正是 `--format json` 存在的原因。缺失的值保持 `null`；每个 `tool` part 均带有 `tool_name`、`arguments`、`result`、`is_error`、`tool_call_id`（缺失时为 `null`），`model`、`tokens`、`tool_calls`、`thoughts` 只在 provider 确实记录时出现。
 
 两种格式内容一致，文件名相同、仅扩展名不同，因此同一目录可以同时存放两者。
 
@@ -130,28 +130,35 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 
 | 供应商 | 状态 | 描述 |
 |----------|--------|-------------|
-| **Antigravity** | 🚧 Beta | CLI（`antigravity`）、2.0（`antigravity-2`）与 IDE（`antigravity-ide`）；读取各自 brain 目录中的全部会话。 |
-| **Claude Code** | 🚧 Beta | 支持 Anthropic 的 `claude` 命令行工具。 |
-| **Gemini CLI** | 🚧 Beta | 支持 Google 的 Gemini 命令行工具。 |
-| **Codex** | 🚧 Beta | 支持 OpenAI Codex CLI。 |
-| **OpenCode** | 🚧 Beta | 读取本地 SQLite 会话、指定的 SQLite 数据库及官方 JSON 会话导出。 |
-| **Cursor** | 🚧 Beta | 只读访问应用级 `state.vscdb`，展开独立会话，保留原生顺序、思考和工具记录。 |
-| **DeepSeek Harness** | 🚧 Beta | `dsh`；读取 `~/.dsh/sessions/` 中当前项目的最新代际 JSONL，支持 Zstandard 压缩及原生压缩整理。 |
-| **Grok Build** | 🚧 Beta | `grok`；读取 `~/.grok/sessions/` 中当前项目的 `updates.jsonl` 与 `summary.json`，重放流式消息和 rewind。 |
-| **Qoder** | 🚧 Beta | 从 `~/.qoder/projects/` 读取当前项目的 Qoder IDE 会话。 |
+| **Antigravity** | 🚧 Beta | CLI（`antigravity`）、2.0（`antigravity-2`）与 IDE（`antigravity-ide`）；读取各自 brain 目录中的会话并保留模型与 token 元数据。 |
+| **Claude Code** | 🚧 Beta | 读取 `CLAUDE_CONFIG_DIR`、`~/.claude/projects/` 或 `~/.config/claude/projects/`，按活跃分支重放并按 `message.id` 对流式用量去重。 |
+| **Gemini CLI** | 🚧 Beta | 读取 `~/.gemini/tmp/` 下的 JSON 快照与 JSONL 日志，重放编辑、补丁与 rewind。 |
+| **Codex** | 🚧 Beta | 从 `~/.codex/sessions/` 与 `archived_sessions/` 的 `response_item` 记录解析，保留轮次模型与 token 用量。 |
+| **OpenCode** | 🚧 Beta | WAL 安全的只读访问本地 SQLite 会话、指定 SQLite 数据库及官方 JSON 会话导出。 |
+| **Pi** | 🚧 Beta | `pi`；从 `~/.pi/agent/sessions/` 读取按项目隔离的 JSONL 会话，重放活跃树分支并配对 `toolCall`/`toolResult`。 |
+| **Cursor** | 🚧 Beta | WAL 安全的只读访问应用级 `state.vscdb`，展开独立会话，保留原生顺序、思考和工具记录。 |
+| **Cursor CLI** | 🚧 Beta | `cursor-cli`；读取 `~/.cursor/chats/` 下按项目隔离的 `store.db`，支持 compaction 链拼接、思考与工具调用配对。 |
+| **DeepSeek Harness** | 🚧 Beta | `dsh`；读取 `~/.dsh/sessions/` 中当前项目的最新代际 JSONL，支持 Zstandard 压缩与区间 surface 替换。 |
+| **Grok Build** | 🚧 Beta | `grok`；读取 `~/.grok/sessions/` 中当前项目的 `updates.jsonl`，重放流式消息、合并工具更新和 rewind。 |
+| **Qoder** | 🚧 Beta | 从 `~/.qoder/projects/` 读取按项目隔离的 Qoder CLI/IDE JSONL 会话，优先按 `cwd`（及 `workspace-directories` 回退）匹配项目并支持 `active-leaf` 分支选择。 |
 | **QoderWork** | 🚧 Beta | 从 `~/.qoderwork/projects/` 读取应用内全部 QoderWork 任务。 |
+| **WorkBuddy** | 🚧 Beta | `workbuddy`；读取 `~/.workbuddy-ai/projects/` 下按项目隔离的 JSONL 会话，通过 `workbuddy.db` 排除已软删除任务并过滤 `<system-reminder>` 注入文本。 |
 
-Claude 系列的源目录扫描会排除子会话记录。显式导入子会话或 sidechain 也会报错，因为它们可能复用父会话身份。
+`--include-subagents` 对所有标记子会话的 provider 生效（`antigravity*`、`codex`、`cursor`、`cursor-cli`、`dsh`、`gemini`、`grok`、`opencode`），默认跳过子 Agent 会话。
+
+Claude 系列的源目录扫描会排除子会话记录；显式导入子会话或 sidechain 会报错，因为它们可能复用父会话身份。解析时按 `uuid`/`parentUuid`/`logicalParentUuid`（及 Qoder `active-leaf`）重放活跃分支，并按 `message.id` 去重流式用量。
+
+DSH 会跳过内部的 `system/message` 与 `developer/message` 提示词，使导出与 App 中人类可见对话保持一致。
 
 Qoder 按当前项目查找会话。QoderWork 任务通常没有工作目录，因此 `waylog pull --provider qoderwork` 会把全部 QoderWork 会话汇总到当前 WayLog 历史目录。
 
-Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。普通子 Agent 会话与自动审批会话（如 Guardian review）默认分别跳过，可按需通过 `--include-subagents` 和 `--include-auto-reviews` 独立开启。结构化导出保留每轮上下文中记录的模型。仅包含事件消息的会话也可导出；如果会话提供 response items，则使用该记录流，不重复加入镜像事件消息。
+Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。普通子 Agent 会话与自动审批会话（如 Guardian review）默认分别跳过，可按需通过 `--include-subagents` 和 `--include-auto-reviews` 独立开启。解析以 `response_item` 为唯一真值来源（无前置消息时回退 `compacted.replacement_history`），过滤内部 `developer` 提示及 harness 注入的 `user` 脚手架以还原人类可见轮次，并从 `turn_context` 与 `token_count` 归属模型和 token 用量。
 
-Gemini 支持 JSON 快照和 JSONL 日志，按原记录顺序重放消息替换、完整检查点、局部修改及 rewind。如果旧 JSON 快照与对应的新 JSONL 日志共存，发现阶段会在迁移尚未完成时保留更完整的旧快照；新日志中明确的修改或 rewind 则以日志为准，即使消息变少。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。子 Agent 会话不会混入主会话。
+Gemini 支持 JSON 快照与 JSONL 日志，同一会话同时存在时优先使用 `.jsonl`，并按原记录顺序重放消息替换、完整检查点、`$patch` 局部更新（含工具状态变化）及 rewind。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。
 
-JSONL 解析器遇到孤立损坏行或没有换行结尾的未写完尾行时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
+JSONL 解析器按字节流读取，遇到孤立损坏行或未写完的尾行（含 EOF 截断的多字节 UTF-8）时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
-Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、最近会话缓存或 `conversation_summaries.db` 的 `workspace_uris` 读取，项目映射缺失或不可读均不会阻止正文导出。
+Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话（传入 `--include-subagents` 可纳入）；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、`cache/last_conversations.json` 或 `conversation_summaries.db` 读取，项目映射缺失或不可读均不会阻止正文导出。`PLANNER_RESPONSE` 中记录的原生 `model` 与 token 用量会一并保留。
 
 收集 Antigravity 历史时，需保留产品目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构。需要项目路径时，同时保留与 `brain/` 同级的 `history.jsonl` 或缓存。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
 

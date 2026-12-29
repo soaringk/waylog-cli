@@ -2,9 +2,9 @@
 
 ## Provider coupling
 
-- OpenCode and Cursor parsing depend on native SQLite schemas and must track upstream changes.
+- OpenCode, Cursor, Cursor CLI, WorkBuddy, and Antigravity metadata parsing depend on native SQLite schemas and probe optional tables/columns defensively to tolerate upstream drift.
 - Provider project-location conventions change across versions and platforms; discovery tests must match real layouts.
-- Providers using the default `find_session` parse every project session, so targeted export is slow on large histories.
+- Project-scoped providers without a direct filename/index key still scan candidate files on `find_session`, so targeted export scales with candidate count on large histories.
 
 ## Content WayLog does not represent
 

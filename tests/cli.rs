@@ -1238,6 +1238,7 @@ fn all_pull_exports_multi_project_local_history_and_supports_session_filter() {
         Command::new(env!("CARGO_BIN_EXE_waylog"))
             .args(args)
             .current_dir(&workdir)
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env("HOME", &fake_home)
             .env("XDG_DATA_HOME", fake_home.join(".local/share"))
             .env("XDG_CONFIG_HOME", fake_home.join(".config"))
@@ -1402,4 +1403,680 @@ fn partial_failure_summary_reports_failed_count_in_text_and_json() {
             .starts_with("1 synced, 0 up to date, 1 failed; history:"),
         "unexpected json summary: {summary_line}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn recursive_pull_under_hidden_ancestor_matches_all_providers_with_structured_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let raft_agents = fake_home.join(".raft/agents");
+    let ag_project = raft_agents.join("agent-ag");
+    let codex_project = raft_agents.join("agent-codex");
+    let pi_project = raft_agents.join("agent-pi");
+    let qoder_project = raft_agents.join("agent-qoder");
+    let hidden_child = raft_agents.join(".hidden-agent");
+    let waylog_child = raft_agents.join(".waylog/nested");
+    let outside_project = fake_home.join("outside-project");
+    for path in [
+        &ag_project,
+        &codex_project,
+        &pi_project,
+        &qoder_project,
+        &hidden_child,
+        &waylog_child,
+        &outside_project,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    // 1. Antigravity: workspace_uris in conversation_summaries.db + tool_calls
+    let ag_root = fake_home.join(".gemini/antigravity-cli");
+    let ag_logs = ag_root.join("brain/ag-session/.system_generated/logs");
+    std::fs::create_dir_all(&ag_logs).unwrap();
+    std::fs::write(
+        ag_logs.join("transcript_full.jsonl"),
+        [
+            serde_json::json!({"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-20T01:00:00Z","content":"check status"}),
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-20T01:00:01Z",
+                "content": "Checking.",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "uptime"}}]
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+    let ag_db = rusqlite::Connection::open(ag_root.join("conversation_summaries.db")).unwrap();
+    ag_db
+        .execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);")
+        .unwrap();
+    ag_db
+        .execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2)",
+            [
+                "ag-session",
+                &serde_json::json!([format!("file://{}", ag_project.display())]).to_string(),
+            ],
+        )
+        .unwrap();
+    drop(ag_db);
+
+    // 2. Codex: includes developer additional_tools declaration + real custom_tool_call/output
+    let codex_dir = fake_home.join(".codex/sessions/2026/12/20");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("rollout-codex.jsonl"),
+        [
+            serde_json::json!({"type":"session_meta","payload":{"id":"codex-sess","cwd":codex_project}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.4"}}),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T02:00:00Z",
+                "payload": {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [{"name": "exec"}]}
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T02:00:01Z",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run"}]}
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T02:00:02Z",
+                "payload": {"type": "custom_tool_call", "status": "completed", "call_id": "call_1", "name": "exec", "input": "echo hi"}
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T02:00:03Z",
+                "payload": {"type": "custom_tool_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "hi"}]}
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+
+    // 3. Pi: visible child under .raft/agents + hidden child + outside project
+    let write_pi = |dir_name: &str, id: &str, cwd: &Path, text: &str| {
+        let session_dir = fake_home.join(".pi/agent/sessions").join(dir_name);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(
+            session_dir.join(format!("2026-12-20T03-00-00-000Z_{id}.jsonl")),
+            [
+                serde_json::json!({"type":"session","version":3,"id":id,"timestamp":"2026-12-20T03:00:00.000Z","cwd":cwd}),
+                serde_json::json!({"type":"message","id":"u1","timestamp":"2026-12-20T03:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":text}]}}),
+                serde_json::json!({
+                    "type": "message",
+                    "id": "a1",
+                    "timestamp": "2026-12-20T03:00:02.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "deepseek-v4",
+                        "content": [{"type": "toolCall", "id": "pi_call_1", "name": "bash", "arguments": {"command": "pwd"}}]
+                    }
+                }),
+                serde_json::json!({
+                    "type": "message",
+                    "id": "tr1",
+                    "timestamp": "2026-12-20T03:00:03.000Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "pi_call_1",
+                        "toolName": "bash",
+                        "content": [{"type": "text", "text": cwd.to_string_lossy()}],
+                        "isError": false
+                    }
+                }),
+            ]
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+    };
+    write_pi("--visible-pi--", "pi-visible", &pi_project, "pi visible");
+    write_pi("--hidden-pi--", "pi-hidden", &hidden_child, "pi hidden");
+    write_pi("--waylog-pi--", "pi-waylog", &waylog_child, "pi waylog");
+    write_pi(
+        "--outside-pi--",
+        "pi-outside",
+        &outside_project,
+        "pi outside",
+    );
+
+    // 4. Qoder CLI: encoded with `.` -> `-`, with workspace-directories + cwd + tool_use/tool_result
+    let qoder_encoded: String = qoder_project
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let qoder_dir = fake_home.join(".qoder/projects").join(qoder_encoded);
+    std::fs::create_dir_all(&qoder_dir).unwrap();
+    std::fs::write(
+        qoder_dir.join("qoder-sess.jsonl"),
+        [
+            serde_json::json!({"type":"workspace-directories","sessionId":"qoder-sess","directories":[qoder_project]}),
+            serde_json::json!({"type":"user","sessionId":"qoder-sess","cwd":qoder_project,"timestamp":"2026-12-20T04:00:00.000Z","isSidechain":false,"message":{"role":"user","content":[{"type":"text","text":"search"}]}}),
+            serde_json::json!({"type":"assistant","sessionId":"qoder-sess","cwd":qoder_project,"timestamp":"2026-12-20T04:00:01.000Z","isSidechain":false,"message":{"role":"assistant","model":"ultimate","content":[{"type":"tool_use","id":"fc_q1","callId":"call_q1","name":"Grep","input":{"pattern":"err"}}]}}),
+            serde_json::json!({"type":"user","sessionId":"qoder-sess","cwd":qoder_project,"timestamp":"2026-12-20T04:00:02.000Z","isSidechain":false,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"fc_q1","content":"not found","is_error":true}]}}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+
+    let run_in = |cwd: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylog"))
+            .args(args)
+            .current_dir(cwd)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", fake_home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+            .output()
+            .expect("waylog should run")
+    };
+
+    // Pull recursively from ~/.raft/agents WITHOUT --hidden: must match all 4 visible children.
+    let out_default = dir.path().join("out-default");
+    let res = run_in(
+        &raft_agents,
+        &[
+            "pull",
+            "--recursive",
+            "--format",
+            "json",
+            "--include-tool-calls",
+            "--output-dir",
+            out_default.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let docs: Vec<serde_json::Value> = std::fs::read_dir(&out_default)
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        docs.len(),
+        4,
+        "expected 4 visible child sessions, got {docs:?}"
+    );
+
+    let by_provider = |name: &str| {
+        docs.iter()
+            .find(|doc| doc["provider"] == name)
+            .unwrap_or_else(|| panic!("missing provider {name}"))
+    };
+
+    let ag_doc = by_provider("antigravity");
+    assert_eq!(ag_doc["project"], ag_project.to_string_lossy().as_ref());
+    let ag_tool = &ag_doc["turns"][1]["parts"][1];
+    assert_eq!(ag_tool["kind"], "tool");
+    assert_eq!(ag_tool["tool_name"], "run_command");
+    assert_eq!(
+        ag_tool["arguments"],
+        serde_json::json!({"CommandLine": "uptime"})
+    );
+    assert_eq!(ag_tool["result"], serde_json::Value::Null);
+    assert_eq!(ag_tool["is_error"], serde_json::Value::Null);
+    assert_eq!(ag_tool["tool_call_id"], serde_json::Value::Null);
+
+    let codex_doc = by_provider("codex");
+    assert_eq!(
+        codex_doc["project"],
+        codex_project.to_string_lossy().as_ref()
+    );
+    let codex_tools: Vec<_> = codex_doc["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["parts"].as_array().into_iter().flatten())
+        .filter(|p| p["kind"] == "tool")
+        .collect();
+    assert_eq!(codex_tools.len(), 1);
+    assert_eq!(codex_tools[0]["tool_name"], "exec");
+    assert_eq!(codex_tools[0]["arguments"], "echo hi");
+    assert_eq!(codex_tools[0]["result"], "hi");
+    assert_eq!(codex_tools[0]["is_error"], serde_json::Value::Null);
+    assert_eq!(codex_tools[0]["tool_call_id"], "call_1");
+
+    let pi_doc = by_provider("pi");
+    assert_eq!(pi_doc["session_id"], "pi-visible");
+    assert_eq!(pi_doc["project"], pi_project.to_string_lossy().as_ref());
+    let pi_tool = &pi_doc["turns"][1]["parts"][0];
+    assert_eq!(pi_tool["kind"], "tool");
+    assert_eq!(pi_tool["tool_name"], "bash");
+    assert_eq!(pi_tool["arguments"], serde_json::json!({"command": "pwd"}));
+    assert_eq!(pi_tool["result"], pi_project.to_string_lossy().as_ref());
+    assert_eq!(pi_tool["is_error"], false);
+    assert_eq!(pi_tool["tool_call_id"], "pi_call_1");
+
+    let qoder_doc = by_provider("qoder");
+    assert_eq!(qoder_doc["session_id"], "qoder-sess");
+    assert_eq!(
+        qoder_doc["project"],
+        qoder_project.to_string_lossy().as_ref()
+    );
+    let qoder_tool = &qoder_doc["turns"][1]["parts"][0];
+    assert_eq!(qoder_tool["kind"], "tool");
+    assert_eq!(qoder_tool["tool_name"], "Grep");
+    assert_eq!(
+        qoder_tool["arguments"],
+        serde_json::json!({"pattern": "err"})
+    );
+    assert_eq!(qoder_tool["result"], "not found");
+    assert_eq!(qoder_tool["is_error"], true);
+    assert_eq!(qoder_tool["tool_call_id"], "fc_q1");
+
+    // Passing --hidden includes `.hidden-agent` while still excluding `.waylog` and outside.
+    let out_hidden = dir.path().join("out-hidden");
+    let res_hidden = run_in(
+        &raft_agents,
+        &[
+            "pull",
+            "--recursive",
+            "--hidden",
+            "--format",
+            "json",
+            "--output-dir",
+            out_hidden.to_str().unwrap(),
+        ],
+    );
+    assert!(res_hidden.status.success());
+    assert_eq!(std::fs::read_dir(&out_hidden).unwrap().count(), 5);
+
+    // Direct non-recursive project pull for both `-p qoder` and `-p pi` inside hidden ancestor.
+    let out_qoder = dir.path().join("out-qoder-single");
+    let res_qoder = run_in(
+        &qoder_project,
+        &[
+            "pull",
+            "-p",
+            "qoder",
+            "--format",
+            "json",
+            "--include-tool-calls",
+            "--output-dir",
+            out_qoder.to_str().unwrap(),
+        ],
+    );
+    assert!(res_qoder.status.success());
+    assert_eq!(std::fs::read_dir(&out_qoder).unwrap().count(), 1);
+
+    let out_pi = dir.path().join("out-pi-single");
+    let res_pi = run_in(
+        &pi_project,
+        &[
+            "pull",
+            "-p",
+            "pi",
+            "--format",
+            "json",
+            "--include-tool-calls",
+            "--output-dir",
+            out_pi.to_str().unwrap(),
+        ],
+    );
+    assert!(res_pi.status.success());
+    assert_eq!(std::fs::read_dir(&out_pi).unwrap().count(), 1);
+}
+
+#[test]
+fn cursor_cli_and_workbuddy_sources_export_cleanly_with_tools() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Cursor CLI store.db source
+    let cursor_session_dir = dir.path().join("cursor-src/ws-hash/cli-ses-1");
+    std::fs::create_dir_all(&cursor_session_dir).unwrap();
+    let store_path = cursor_session_dir.join("store.db");
+    {
+        use sha2::{Digest, Sha256};
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+        let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        let insert_blob = |data: &[u8]| -> Vec<u8> {
+            let mut h = Sha256::new();
+            h.update(data);
+            let digest = h.finalize().to_vec();
+            conn.execute(
+                "INSERT INTO blobs VALUES (?1, ?2)",
+                rusqlite::params![hex(&digest), data],
+            )
+            .unwrap();
+            digest
+        };
+        let u = insert_blob(
+            serde_json::json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "<user_query>List files</user_query>"}]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let a = insert_blob(
+            serde_json::json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "tool-call", "toolCallId": "c1", "toolName": "ls", "args": {"dir": "."}},
+                    {"type": "text", "text": "Done."}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let t = insert_blob(
+            serde_json::json!({
+                "role": "tool",
+                "content": [
+                    {"type": "tool-result", "toolCallId": "c1", "toolName": "ls", "result": "Cargo.toml", "isError": false}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let mut root_proto = Vec::new();
+        for digest in [&u, &a, &t] {
+            root_proto.push((1 << 3) | 2);
+            root_proto.push(32);
+            root_proto.extend_from_slice(digest);
+        }
+        let root_hash = insert_blob(&root_proto);
+        let meta0 = serde_json::json!({
+            "createdAt": 1_780_000_000_000_i64,
+            "latestRootBlobId": hex(&root_hash)
+        });
+        conn.execute(
+            "INSERT INTO meta VALUES ('0', ?1)",
+            [hex(meta0.to_string().as_bytes())],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        cursor_session_dir.join("meta.json"),
+        serde_json::json!({"cwd": "/workspace/demo", "createdAtMs": 1_780_000_000_000_i64})
+            .to_string(),
+    )
+    .unwrap();
+
+    let out_cursor_cli = dir.path().join("out-cursor-cli");
+    let res = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "cursor-cli",
+            "--source",
+            dir.path().join("cursor-src").to_str().unwrap(),
+            "--format",
+            "json",
+            "--include-tool-calls",
+            "--output-dir",
+            out_cursor_cli.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let exported: Vec<_> = std::fs::read_dir(&out_cursor_cli)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(exported.len(), 1);
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&exported[0]).unwrap()).unwrap();
+    assert_eq!(doc["provider"], "cursor-cli");
+    assert_eq!(doc["session_id"], "cli-ses-1");
+    assert_eq!(doc["project"], "/workspace/demo");
+    assert_eq!(doc["turns"][0]["content"], "List files");
+    assert_eq!(doc["turns"][1]["parts"][0]["tool_name"], "ls");
+    assert_eq!(doc["turns"][1]["parts"][0]["result"], "Cargo.toml");
+
+    // 2. WorkBuddy source directory with deleted task filtered by workbuddy.db
+    let wb_root = dir.path().join("workbuddy-src");
+    let wb_proj = wb_root.join("projects/-workspace-demo");
+    std::fs::create_dir_all(&wb_proj).unwrap();
+    let active_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let deleted_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    std::fs::write(
+        wb_proj.join(format!("{active_id}.jsonl")),
+        [
+            serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "sessionId": active_id,
+                "cwd": "/workspace/demo",
+                "timestamp": 1_780_000_000_000_i64,
+                "content": [{"type": "input_text", "text": "<system-reminder>ctx</system-reminder><user_query>hello wb</user_query>"}]
+            }),
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "sessionId": active_id,
+                "timestamp": 1_780_000_001_000_i64,
+                "providerData": {"model": "hunyuan-t1"},
+                "content": [{"type": "output_text", "text": "hi from wb"}]
+            }),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        wb_proj.join(format!("{deleted_id}.jsonl")),
+        serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "sessionId": deleted_id,
+            "cwd": "/workspace/demo",
+            "timestamp": 1_780_000_000_000_i64,
+            "content": [{"type": "input_text", "text": "<user_query>deleted</user_query>"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(wb_root.join("workbuddy.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, deleted_at INTEGER);
+             INSERT INTO sessions VALUES ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', NULL);
+             INSERT INTO sessions VALUES ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 1780000099999);",
+        )
+        .unwrap();
+    }
+
+    let out_wb = dir.path().join("out-wb");
+    let res_wb = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "workbuddy",
+            "--source",
+            wb_root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--output-dir",
+            out_wb.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        res_wb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res_wb.stderr)
+    );
+    let wb_files: Vec<_> = std::fs::read_dir(&out_wb)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(wb_files.len(), 1);
+    let wb_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&wb_files[0]).unwrap()).unwrap();
+    assert_eq!(wb_doc["provider"], "workbuddy");
+    assert_eq!(wb_doc["session_id"], active_id);
+    assert_eq!(wb_doc["turns"][0]["content"], "hello wb");
+    assert_eq!(wb_doc["turns"][1]["parts"][0]["content"], "hi from wb");
+}
+
+#[test]
+fn include_subagents_flag_applies_to_opencode_and_gemini() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // OpenCode DB with one parent and one child session
+    let db = dir.path().join("opencode.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);
+             INSERT INTO session VALUES ('ses_main', '/proj', NULL, 1700000000000, 1700000001000);
+             INSERT INTO session VALUES ('ses_sub', '/proj', 'ses_main', 1700000000000, 1700000002000);
+             INSERT INTO message VALUES ('m1', 'ses_main', 1700000000000, '{\"role\":\"user\"}');
+             INSERT INTO message VALUES ('m2', 'ses_sub', 1700000000000, '{\"role\":\"user\"}');
+             INSERT INTO part VALUES ('p1', 'm1', 'ses_main', '{\"type\":\"text\",\"text\":\"main\"}');
+             INSERT INTO part VALUES ('p2', 'm2', 'ses_sub', '{\"type\":\"text\",\"text\":\"sub\"}');",
+        )
+        .unwrap();
+    }
+
+    let out_default = dir.path().join("oc-default");
+    let res = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "opencode",
+            "--source",
+            db.to_str().unwrap(),
+            "--output-dir",
+            out_default.to_str().unwrap(),
+        ],
+    );
+    assert!(res.status.success());
+    assert_eq!(std::fs::read_dir(&out_default).unwrap().count(), 1);
+
+    let out_sub = dir.path().join("oc-sub");
+    let res_sub = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "opencode",
+            "--source",
+            db.to_str().unwrap(),
+            "--include-subagents",
+            "--output-dir",
+            out_sub.to_str().unwrap(),
+        ],
+    );
+    assert!(res_sub.status.success());
+    assert_eq!(std::fs::read_dir(&out_sub).unwrap().count(), 2);
+
+    // Gemini source directory with one main and one subagent recording:
+    // turning --include-subagents off after exporting must never wipe the existing subagent file.
+    let gemini_dir = dir.path().join("gemini-chats");
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    let main_log = gemini_dir.join("main.jsonl");
+    let sub_log = gemini_dir.join("sub.jsonl");
+    std::fs::write(
+        &main_log,
+        concat!(
+            r#"{"sessionId":"gem-main","kind":"main"}"#,
+            "\n",
+            r#"{"id":"u1","type":"user","content":"main prompt"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &sub_log,
+        concat!(
+            r#"{"sessionId":"gem-sub","kind":"subagent"}"#,
+            "\n",
+            r#"{"id":"u2","type":"user","content":"subagent prompt"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let out_gem = dir.path().join("gem-out");
+    let gem_with_sub = run_waylog(
+        dir.path(),
+        &[
+            "pull",
+            "--provider",
+            "gemini",
+            "--source",
+            gemini_dir.to_str().unwrap(),
+            "--include-subagents",
+            "--output-dir",
+            out_gem.to_str().unwrap(),
+        ],
+    );
+    assert!(gem_with_sub.status.success());
+    let exported_with_sub: Vec<_> = std::fs::read_dir(&out_gem)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(exported_with_sub.len(), 2);
+    let sub_export_path = exported_with_sub
+        .iter()
+        .find(|p| p.file_name().unwrap().to_string_lossy().contains("gem-sub"))
+        .unwrap()
+        .clone();
+    let sub_before = std::fs::read_to_string(&sub_export_path).unwrap();
+    assert!(sub_before.contains("subagent prompt"));
+
+    // Re-running without --include-subagents (both directory and direct file --source)
+    // must leave the previously exported subagent file completely intact.
+    for source_path in [&gemini_dir, &sub_log] {
+        let gem_without_sub = run_waylog(
+            dir.path(),
+            &[
+                "pull",
+                "--provider",
+                "gemini",
+                "--source",
+                source_path.to_str().unwrap(),
+                "--output-dir",
+                out_gem.to_str().unwrap(),
+            ],
+        );
+        assert!(gem_without_sub.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&sub_export_path).unwrap(),
+            sub_before
+        );
+    }
 }

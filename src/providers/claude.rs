@@ -1,13 +1,13 @@
-use super::jsonl::JsonlReader;
+use super::jsonl::{probe_jsonl, JsonlReader};
 use crate::error::{Result, WaylogError};
 use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct ClaudeProvider {
     data_dir: Option<PathBuf>,
@@ -25,17 +25,44 @@ impl ClaudeProvider {
         }
     }
 
-    fn data_dir(&self) -> Result<PathBuf> {
+    fn data_dirs(&self) -> Result<Vec<PathBuf>> {
         if let Some(data_dir) = &self.data_dir {
-            return Ok(data_dir.clone());
+            return Ok(vec![data_dir.clone()]);
         }
-        path::get_ai_data_dir("claude").map(|path| path.join("projects"))
+        if let Some(config_dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+            return Ok(vec![PathBuf::from(config_dir).join("projects")]);
+        }
+
+        let primary = path::get_ai_data_dir("claude")?.join("projects");
+        let alt = path::home_dir()?.join(".config/claude/projects");
+        let mut dirs = Vec::new();
+        if primary.is_dir() {
+            dirs.push(primary.clone());
+        }
+        if alt.is_dir() && alt != primary {
+            dirs.push(alt);
+        }
+        if dirs.is_empty() {
+            dirs.push(primary);
+        }
+        Ok(dirs)
     }
 
-    fn session_dir(&self, project_path: &Path) -> Result<PathBuf> {
-        Ok(self
-            .data_dir()?
-            .join(path::encode_path_claude(project_path)))
+    async fn session_dirs(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
+        let mut encoded = vec![path::encode_path_claude(project_path)];
+        if let Ok(canonical) = fs::canonicalize(project_path).await {
+            let canonical_encoded = path::encode_path_claude(&canonical);
+            if canonical_encoded != encoded[0] {
+                encoded.push(canonical_encoded);
+            }
+        }
+        let mut dirs = Vec::new();
+        for root in self.data_dirs()? {
+            for key in &encoded {
+                dirs.push(root.join(key));
+            }
+        }
+        Ok(dirs)
     }
 }
 
@@ -67,10 +94,21 @@ pub(super) async fn main_session_files(directories: &[PathBuf]) -> Result<Vec<Pa
             let session_path = entry.path();
             if session_path.is_file()
                 && session_path.extension().and_then(|value| value.to_str()) == Some("jsonl")
-                && is_main_session(&session_path).await.unwrap_or(false)
             {
-                let modified = fs::metadata(&session_path).await?.modified()?;
-                candidates.push((session_path, modified));
+                match is_main_session(&session_path).await {
+                    Ok(true) => {
+                        let modified = fs::metadata(&session_path).await?.modified()?;
+                        candidates.push((session_path, modified));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            path = %session_path.display(),
+                            %error,
+                            "Skipping unreadable session candidate during discovery"
+                        );
+                    }
+                }
             }
         }
     }
@@ -118,9 +156,10 @@ pub(super) async fn parse_jsonl_session(
     }
     let mut records = JsonlReader::open(file_path).await?;
 
-    let mut messages = Vec::new();
+    let mut events = Vec::new();
     let mut session_id = String::new();
     let mut project_path = PathBuf::new();
+    let mut workspace_dir = PathBuf::new();
 
     while let Some(event) = records.next::<ClaudeEvent>().await? {
         if event.is_sidechain == Some(true) {
@@ -132,15 +171,61 @@ pub(super) async fn parse_jsonl_session(
             }
         }
         if project_path.as_os_str().is_empty() {
-            if let Some(cwd) = &event.cwd {
+            if let Some(cwd) = event.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
                 project_path = PathBuf::from(cwd);
             }
         }
-
-        if matches!(event.event_type.as_str(), "user" | "assistant") {
-            let parsed = parse_messages(event)?;
-            messages.extend(parsed);
+        if workspace_dir.as_os_str().is_empty() && event.event_type == "workspace-directories" {
+            if let Some(dir) = event
+                .directories
+                .as_ref()
+                .and_then(|dirs| dirs.first())
+                .filter(|dir| !dir.is_empty())
+            {
+                workspace_dir = PathBuf::from(dir);
+            }
         }
+        events.push(event);
+    }
+
+    let active_events = select_active_branch(events);
+
+    let mut messages = Vec::new();
+    let mut usage_target_by_message_id: HashMap<String, usize> = HashMap::new();
+    let mut runtime_model: Option<String> = None;
+
+    for event in active_events {
+        if event.event_type == "runtime-config" {
+            if let Some(model) = event.model.as_deref().filter(|model| !model.is_empty()) {
+                runtime_model = Some(model.to_string());
+            }
+            continue;
+        }
+        if matches!(event.event_type.as_str(), "user" | "assistant") {
+            let parsed = parse_messages(event, runtime_model.as_deref())?;
+            if parsed.messages.is_empty() {
+                continue;
+            }
+            let first_index = messages.len();
+            messages.extend(parsed.messages);
+
+            if let Some(tokens) = parsed.tokens {
+                if let Some(message_id) = parsed.message_id {
+                    if let Some(&existing_index) = usage_target_by_message_id.get(&message_id) {
+                        messages[existing_index].metadata.tokens = Some(tokens);
+                    } else {
+                        messages[first_index].metadata.tokens = Some(tokens);
+                        usage_target_by_message_id.insert(message_id, first_index);
+                    }
+                } else {
+                    messages[first_index].metadata.tokens = Some(tokens);
+                }
+            }
+        }
+    }
+
+    if project_path.as_os_str().is_empty() {
+        project_path = workspace_dir;
     }
 
     if session_id.is_empty() {
@@ -162,6 +247,50 @@ pub(super) async fn parse_jsonl_session(
     })
 }
 
+fn select_active_branch(events: Vec<ClaudeEvent>) -> Vec<ClaudeEvent> {
+    let nodes: Vec<BranchNode<'_>> = events
+        .iter()
+        .map(|event| {
+            let id = event.uuid.as_deref().filter(|u| !u.is_empty());
+            let parent = event
+                .parent_uuid
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    event
+                        .logical_parent_uuid
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                });
+            let active_leaf = (event.event_type == "active-leaf")
+                .then(|| event.leaf_uuid.as_deref().filter(|u| !u.is_empty()))
+                .flatten();
+            BranchNode {
+                id,
+                parent,
+                active_leaf,
+                is_leaf_candidate: matches!(event.event_type.as_str(), "user" | "assistant")
+                    && id.is_some(),
+                bridges_to_prev: event.event_type == "system"
+                    && event.subtype.as_deref() == Some("compact_boundary"),
+            }
+        })
+        .collect();
+
+    let Some(active) = select_active_branch_indices(&nodes) else {
+        return events;
+    };
+
+    events
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            let keep = event.uuid.as_deref().is_none_or(str::is_empty) || active.contains(&index);
+            keep.then_some(event)
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Provider for ClaudeProvider {
     fn name(&self) -> &str {
@@ -169,18 +298,25 @@ impl Provider for ClaudeProvider {
     }
 
     async fn find_session(&self, project_path: &Path, session_id: &str) -> Result<Option<PathBuf>> {
-        let session_path = self
-            .session_dir(project_path)?
-            .join(format!("{session_id}.jsonl"));
-        Ok(session_path.exists().then_some(session_path))
+        for directory in self.session_dirs(project_path).await? {
+            let session_path = directory.join(format!("{session_id}.jsonl"));
+            if session_path.is_file() && is_main_session(&session_path).await.unwrap_or(false) {
+                return Ok(Some(session_path));
+            }
+        }
+        Ok(None)
     }
 
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
-        main_session_files(&[self.session_dir(project_path)?]).await
+        let dirs = self.session_dirs(project_path).await?;
+        main_session_files(&dirs).await
     }
 
     async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
-        let project_dirs = child_directories(&self.data_dir()?).await?;
+        let mut project_dirs = Vec::new();
+        for root in self.data_dirs()? {
+            project_dirs.extend(child_directories(&root).await?);
+        }
         main_session_files(&project_dirs).await
     }
 
@@ -193,25 +329,50 @@ impl Provider for ClaudeProvider {
     }
 
     fn has_history(&self) -> bool {
-        self.data_dir().is_ok_and(|directory| directory.exists())
+        self.data_dirs()
+            .is_ok_and(|dirs| dirs.iter().any(|directory| directory.exists()))
     }
 }
 
-fn parse_messages(event: ClaudeEvent) -> Result<Vec<ChatMessage>> {
+struct ParsedEventMessages {
+    messages: Vec<ChatMessage>,
+    message_id: Option<String>,
+    tokens: Option<TokenUsage>,
+}
+
+fn parse_messages(event: ClaudeEvent, fallback_model: Option<&str>) -> Result<ParsedEventMessages> {
     let role = match event.event_type.as_str() {
         "user" => MessageRole::User,
         "assistant" => MessageRole::Assistant(AssistantOutput::Message),
-        _ => return Ok(Vec::new()),
+        _ => {
+            return Ok(ParsedEventMessages {
+                messages: Vec::new(),
+                message_id: None,
+                tokens: None,
+            })
+        }
     };
     let Some(message) = event.message else {
-        return Ok(Vec::new());
+        return Ok(ParsedEventMessages {
+            messages: Vec::new(),
+            message_id: None,
+            tokens: None,
+        });
     };
-    let timestamp = parse_timestamp(event.timestamp.as_ref());
-    let model = message.model;
-    let tokens = message.usage.as_ref().map(|usage| TokenUsage {
-        input: usage.input_tokens,
-        output: usage.output_tokens,
-        cached: usage.cache_read_input_tokens.unwrap_or(0),
+    let timestamp = parse_timestamp_value(event.timestamp.as_ref());
+    let is_assistant = matches!(role, MessageRole::Assistant(_));
+    let model = message.model.filter(|m| !m.is_empty()).or_else(|| {
+        is_assistant
+            .then(|| fallback_model.map(str::to_string))
+            .flatten()
+    });
+    let message_id = message.id.filter(|id| !id.is_empty());
+    let tokens = message.usage.as_ref().and_then(|usage| {
+        TokenUsage::non_zero(
+            u64::from(usage.input_tokens),
+            u64::from(usage.output_tokens),
+            u64::from(usage.cache_read_input_tokens.unwrap_or(0)),
+        )
     });
     let exported = |item: &serde_json::Value| {
         matches!(
@@ -250,7 +411,11 @@ fn parse_messages(event: ClaudeEvent) -> Result<Vec<ChatMessage>> {
                 else {
                     continue;
                 };
-                messages.push(ChatMessage::reasoning(timestamp, thinking.to_string()));
+                let mut record = ChatMessage::reasoning(timestamp, thinking.to_string());
+                if is_assistant {
+                    record.metadata.model = model.clone();
+                }
+                messages.push(record);
             }
             Some("text") => {
                 let Some(text) = item.get("text").and_then(serde_json::Value::as_str) else {
@@ -262,11 +427,6 @@ fn parse_messages(event: ClaudeEvent) -> Result<Vec<ChatMessage>> {
                     content: text.to_string(),
                     metadata: MessageMetadata {
                         model: model.clone(),
-                        tokens: if text_index == 0 {
-                            tokens.clone()
-                        } else {
-                            None
-                        },
                         tool_calls: if text_index == 0 {
                             tool_calls.clone()
                         } else {
@@ -278,60 +438,98 @@ fn parse_messages(event: ClaudeEvent) -> Result<Vec<ChatMessage>> {
                 text_index += 1;
             }
             _ if is_tool_payload(&item) => {
-                messages.push(ChatMessage::tool(timestamp, item));
+                let mut tool = ChatMessage::tool(timestamp, item);
+                if is_assistant {
+                    tool.metadata.model = model.clone();
+                }
+                messages.push(tool);
             }
             _ => {}
         }
     }
 
-    Ok(messages)
+    Ok(ParsedEventMessages {
+        messages,
+        message_id,
+        tokens,
+    })
 }
 
-async fn is_main_session(path: &Path) -> Result<bool> {
-    let file = fs::File::open(path).await?;
-    let reader = BufReader::new(file);
-    let mut lines = reader.lines();
+pub(super) struct JsonlSessionProbe {
+    pub is_main: bool,
+    pub session_id: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub workspace_dir: Option<PathBuf>,
+}
 
-    let mut checked_lines = 0;
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
+pub(super) async fn probe_jsonl_session(path: &Path) -> Result<JsonlSessionProbe> {
+    let mut is_sidechain: Option<bool> = None;
+    let mut session_id: Option<String> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut workspace_dir: Option<PathBuf> = None;
 
-        if checked_lines >= 10 {
-            break;
-        }
-        checked_lines += 1;
-
-        if let Ok(event) = serde_json::from_str::<ClaudeEvent>(&line) {
-            if let Some(is_sidechain) = event.is_sidechain {
-                return Ok(!is_sidechain);
+    probe_jsonl(path, 50, |line| {
+        if let Ok(event) = serde_json::from_str::<ClaudeEvent>(line) {
+            if is_sidechain.is_none() {
+                if let Some(sidechain) = event.is_sidechain {
+                    is_sidechain = Some(sidechain);
+                    if sidechain {
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            if session_id.is_none() {
+                session_id = event.session_id.filter(|id| !id.is_empty());
+            }
+            if cwd.is_none() {
+                cwd = event.cwd.filter(|dir| !dir.is_empty()).map(PathBuf::from);
+            }
+            if workspace_dir.is_none() && event.event_type == "workspace-directories" {
+                workspace_dir = event
+                    .directories
+                    .and_then(|mut dirs| dirs.drain(..).next())
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from);
+            }
+            if is_sidechain.is_some() && session_id.is_some() && cwd.is_some() {
+                return ControlFlow::Break(());
             }
         }
-    }
+        ControlFlow::Continue(())
+    })
+    .await?;
 
-    Ok(true)
+    Ok(JsonlSessionProbe {
+        is_main: !is_sidechain.unwrap_or(false),
+        session_id,
+        cwd,
+        workspace_dir,
+    })
 }
 
-fn parse_timestamp(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
-    match value? {
-        serde_json::Value::String(value) => DateTime::parse_from_rfc3339(value)
-            .ok()
-            .map(|timestamp| timestamp.with_timezone(&Utc)),
-        serde_json::Value::Number(value) => DateTime::from_timestamp_millis(value.as_i64()?),
-        _ => None,
-    }
+pub(super) async fn is_main_session(path: &Path) -> Result<bool> {
+    Ok(probe_jsonl_session(path).await?.is_main)
 }
 
 #[derive(Debug, Deserialize)]
 struct ClaudeEvent {
     #[serde(rename = "type")]
     event_type: String,
+    subtype: Option<String>,
+    uuid: Option<String>,
+    #[serde(rename = "leafUuid")]
+    leaf_uuid: Option<String>,
+    #[serde(rename = "parentUuid")]
+    parent_uuid: Option<String>,
+    #[serde(rename = "logicalParentUuid")]
+    logical_parent_uuid: Option<String>,
 
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
 
     cwd: Option<String>,
+    directories: Option<Vec<String>>,
+    model: Option<String>,
     timestamp: Option<serde_json::Value>,
 
     #[serde(rename = "isSidechain")]
@@ -342,6 +540,7 @@ struct ClaudeEvent {
 
 #[derive(Debug, Deserialize)]
 struct ClaudeMessage {
+    id: Option<String>,
     content: ClaudeContent,
     model: Option<String>,
     usage: Option<ClaudeUsage>,
@@ -356,7 +555,9 @@ enum ClaudeContent {
 
 #[derive(Debug, Deserialize)]
 struct ClaudeUsage {
+    #[serde(default)]
     input_tokens: u32,
+    #[serde(default)]
     output_tokens: u32,
     cache_read_input_tokens: Option<u32>,
 }
@@ -368,11 +569,19 @@ mod tests {
     fn create_user_event(content: &str) -> ClaudeEvent {
         ClaudeEvent {
             event_type: "user".to_string(),
+            subtype: None,
+            uuid: None,
+            leaf_uuid: None,
+            parent_uuid: None,
+            logical_parent_uuid: None,
             session_id: Some("test-session".to_string()),
             cwd: None,
+            directories: None,
+            model: None,
             timestamp: None,
             is_sidechain: None,
             message: Some(ClaudeMessage {
+                id: None,
                 content: ClaudeContent::Text(content.to_string()),
                 model: None,
                 usage: None,
@@ -384,7 +593,7 @@ mod tests {
     fn preserves_user_text_without_rewriting_provider_markup() {
         let content = "<ide_opened_file>some/path/file.txt</ide_opened_file>";
         let event = create_user_event(content);
-        let result = parse_messages(event).unwrap();
+        let result = parse_messages(event, None).unwrap().messages;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].content, content);
     }
@@ -393,23 +602,31 @@ mod tests {
     fn records_thinking_blocks_in_order_and_skips_redacted_thinking() {
         let event = ClaudeEvent {
             event_type: "assistant".to_string(),
+            subtype: None,
+            uuid: None,
+            leaf_uuid: None,
+            parent_uuid: None,
+            logical_parent_uuid: None,
             session_id: Some("test-session".to_string()),
             cwd: None,
+            directories: None,
+            model: None,
             timestamp: Some(serde_json::json!("2026-07-22T00:00:00Z")),
             is_sidechain: None,
             message: Some(ClaudeMessage {
+                id: Some("msg_1".to_string()),
                 content: ClaudeContent::Array(vec![
                     serde_json::json!({"type": "text", "text": "Let me think"}),
                     serde_json::json!({"type": "thinking", "thinking": "Weighing two designs"}),
                     serde_json::json!({"type": "redacted_thinking", "data": "opaque"}),
                     serde_json::json!({"type": "text", "text": "Here is the plan"}),
                 ]),
-                model: None,
+                model: Some("claude-sonnet".to_string()),
                 usage: None,
             }),
         };
 
-        let messages = parse_messages(event).unwrap();
+        let messages = parse_messages(event, None).unwrap().messages;
 
         assert_eq!(
             messages
@@ -431,17 +648,26 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(messages[1].metadata.model.as_deref(), Some("claude-sonnet"));
     }
 
     #[test]
     fn parses_tool_use_and_result_as_tool_messages() {
         let event = ClaudeEvent {
             event_type: "assistant".to_string(),
+            subtype: None,
+            uuid: None,
+            leaf_uuid: None,
+            parent_uuid: None,
+            logical_parent_uuid: None,
             session_id: Some("test-session".to_string()),
             cwd: None,
+            directories: None,
+            model: None,
             timestamp: Some(serde_json::json!("2026-07-22T00:00:00Z")),
             is_sidechain: None,
             message: Some(ClaudeMessage {
+                id: None,
                 content: ClaudeContent::Array(vec![
                     serde_json::json!({"type": "text", "text": "Checking the file"}),
                     serde_json::json!({"type": "tool_use", "id": "tool-1", "name": "Read", "input": {"file_path": "src/main.rs"}}),
@@ -452,7 +678,7 @@ mod tests {
             }),
         };
 
-        let messages = parse_messages(event).unwrap();
+        let messages = parse_messages(event, None).unwrap().messages;
 
         assert_eq!(messages.len(), 3);
         assert_eq!(
@@ -471,6 +697,108 @@ mod tests {
         );
         assert_eq!(messages[2].metadata.tool_call_id.as_deref(), Some("tool-1"));
         assert!(messages[2].content.contains("file contents"));
+    }
+
+    #[tokio::test]
+    async fn deduplicates_usage_by_message_id_and_preserves_tokens_on_thinking_and_tool_lines() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("split-blocks.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "s1",
+                "message": {"content": "inspect"}
+            }),
+            // Block 1: thinking only (initial usage)
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s1",
+                "message": {
+                    "id": "msg_abc",
+                    "model": "claude-opus",
+                    "usage": {"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 20},
+                    "content": [{"type": "thinking", "thinking": "planning"}]
+                }
+            }),
+            // Block 2: tool_use only (updated usage for same message.id)
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s1",
+                "message": {
+                    "id": "msg_abc",
+                    "model": "claude-opus",
+                    "usage": {"input_tokens": 100, "output_tokens": 42, "cache_read_input_tokens": 20},
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"path": "a"}}]
+                }
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "claude").await.unwrap();
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(
+            session.messages[1].role,
+            MessageRole::Assistant(AssistantOutput::Reasoning)
+        );
+        assert_eq!(
+            session.messages[1].metadata.model.as_deref(),
+            Some("claude-opus")
+        );
+        let tokens = session.messages[1].metadata.tokens.as_ref().unwrap();
+        assert_eq!((tokens.input, tokens.output, tokens.cached), (100, 42, 20));
+        // Second line sharing message.id must not duplicate tokens.
+        assert!(session.messages[2].metadata.tokens.is_none());
+        assert_eq!(
+            session.messages[2].metadata.model.as_deref(),
+            Some("claude-opus")
+        );
+    }
+
+    #[tokio::test]
+    async fn replays_parent_uuid_dag_across_compaction_and_drops_rewound_branch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("rewound.jsonl");
+        let events = [
+            serde_json::json!({"type":"user","uuid":"u1","parentUuid":null,"sessionId":"s1","message":{"content":"first"}}),
+            serde_json::json!({"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"s1","message":{"content":"reply1"}}),
+            serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":"cb1","parentUuid":null,"logicalParentUuid":"a1","sessionId":"s1"}),
+            // Abandoned branch after compaction
+            serde_json::json!({"type":"user","uuid":"u2-dead","parentUuid":"cb1","sessionId":"s1","message":{"content":"wrong turn"}}),
+            serde_json::json!({"type":"assistant","uuid":"a2-dead","parentUuid":"u2-dead","sessionId":"s1","message":{"content":"wrong reply"}}),
+            // Active branch after /rewind to cb1
+            serde_json::json!({"type":"user","uuid":"u2-live","parentUuid":"cb1","sessionId":"s1","message":{"content":"revised turn"}}),
+            serde_json::json!({"type":"assistant","uuid":"a2-live","parentUuid":"u2-live","sessionId":"s1","message":{"content":"revised reply"}}),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "claude").await.unwrap();
+        let texts: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|msg| msg.content.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first", "reply1", "revised turn", "revised reply"]
+        );
     }
 
     #[tokio::test]
@@ -594,5 +922,356 @@ mod tests {
 
         let missing = ClaudeProvider::with_data_dir(directory.path().join("missing"));
         assert!(missing.get_all_local_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_leaf_event_selects_explicit_branch_over_later_abandoned_records() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let file = directory.path().join("qoder-branch.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "start"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "branch A"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "abandoned branch B"}
+            }),
+            serde_json::json!({
+                "type": "active-leaf",
+                "leafUuid": "a1",
+                "explicit": true,
+                "sessionId": "s1"
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "qoder").await.unwrap();
+        let contents: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["start", "branch A"]);
+    }
+
+    #[tokio::test]
+    async fn linear_log_with_mid_file_gap_or_new_root_is_not_pruned() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let file = directory.path().join("linear-gap.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "turn 1"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "reply 1"}
+            }),
+            // Simulated dropped/corrupt u2 leaves a2 pointing to a missing parent.
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "missing-u2",
+                "sessionId": "s1",
+                "message": {"content": "reply 2"}
+            }),
+            // Non-compact_boundary new root later in a linear log.
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "turn 3"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "parentUuid": "u3",
+                "sessionId": "s1",
+                "message": {"content": "reply 3"}
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "claude").await.unwrap();
+        let contents: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["turn 1", "reply 1", "reply 2", "turn 3", "reply 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_order_leaf_follows_messages_appended_after_active_leaf_and_ignores_tail_orphan() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let file = directory.path().join("active-leaf-file-order.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "start"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "branch A"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "abandoned branch B"}
+            }),
+            serde_json::json!({
+                "type": "active-leaf",
+                "leafUuid": "a1",
+                "sessionId": "s1"
+            }),
+            // Newer connected turns appended on branch A after active-leaf.
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "parentUuid": "a1",
+                "sessionId": "s1",
+                "message": {"content": "follow-up on A"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "parentUuid": "u2",
+                "sessionId": "s1",
+                "message": {"content": "reply on A"}
+            }),
+            // Isolated trailing record without a valid parent in index must not hijack leaf.
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-orphan",
+                "parentUuid": "missing-parent",
+                "sessionId": "s1",
+                "message": {"content": "isolated tail"}
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "qoder").await.unwrap();
+        let contents: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["start", "branch A", "follow-up on A", "reply on A"]
+        );
+    }
+
+    #[tokio::test]
+    async fn forked_log_skips_isolated_tail_node_and_bridges_dangling_parent() {
+        let directory = tempfile::TempDir::new().unwrap();
+
+        // Case 1: trailing isolated node (null or unknown parent) cannot prune conversation to 1.
+        let orphan_file = directory.path().join("fork-orphan.jsonl");
+        let orphan_events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "start"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "abandoned"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "u1",
+                "sessionId": "s1",
+                "message": {"content": "active"}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-orphan-null",
+                "parentUuid": null,
+                "sessionId": "s1",
+                "message": {"content": "isolated root"}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-orphan-missing",
+                "parentUuid": "nonexistent",
+                "sessionId": "s1",
+                "message": {"content": "isolated dangling"}
+            }),
+        ];
+        fs::write(
+            &orphan_file,
+            orphan_events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+        let orphan_session = parse_jsonl_session(&orphan_file, "claude").await.unwrap();
+        let orphan_contents: Vec<&str> = orphan_session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(orphan_contents, vec!["start", "active"]);
+
+        // Case 2: mid-branch dangling parent bridges via predecessor instead of dropping prefix.
+        let gap_file = directory.path().join("fork-gap.jsonl");
+        let gap_events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": "s2",
+                "message": {"content": "start"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "s2",
+                "message": {"content": "abandoned"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "parentUuid": "u1",
+                "sessionId": "s2",
+                "message": {"content": "active 1"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a3",
+                "parentUuid": "missing-u2",
+                "sessionId": "s2",
+                "message": {"content": "active 2 after gap"}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u3",
+                "parentUuid": "a3",
+                "sessionId": "s2",
+                "message": {"content": "follow-up"}
+            }),
+        ];
+        fs::write(
+            &gap_file,
+            gap_events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+        let gap_session = parse_jsonl_session(&gap_file, "claude").await.unwrap();
+        let gap_contents: Vec<&str> = gap_session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            gap_contents,
+            vec!["start", "active 1", "active 2 after gap", "follow-up"]
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_config_model_updates_in_file_order_without_backdating() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let file = directory.path().join("model-switch.jsonl");
+        let events = [
+            serde_json::json!({"type": "runtime-config", "model": "model-a", "sessionId": "s1"}),
+            serde_json::json!({"type": "assistant", "sessionId": "s1", "message": {"content": "first"}}),
+            serde_json::json!({"type": "runtime-config", "model": "model-b", "sessionId": "s1"}),
+            serde_json::json!({"type": "assistant", "sessionId": "s1", "message": {"content": "second"}}),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "qoder").await.unwrap();
+        assert_eq!(
+            session.messages[0].metadata.model.as_deref(),
+            Some("model-a")
+        );
+        assert_eq!(
+            session.messages[1].metadata.model.as_deref(),
+            Some("model-b")
+        );
     }
 }

@@ -1,7 +1,8 @@
 use crate::error::Result;
 use crate::providers::base::{ChatSession, Provider};
 use crate::providers::claude::{
-    child_directories, main_session_files, parse_jsonl_session, select_main_source_paths,
+    child_directories, is_main_session, main_session_files, parse_jsonl_session,
+    probe_jsonl_session, select_main_source_paths,
 };
 use crate::utils::path;
 use async_trait::async_trait;
@@ -50,10 +51,34 @@ impl Provider for QoderWorkProvider {
         _project_path: &Path,
         session_id: &str,
     ) -> Result<Option<PathBuf>> {
-        for directory in self.session_directories().await? {
-            let session_path = directory.join(format!("{session_id}.jsonl"));
-            if session_path.is_file() {
-                return Ok(Some(session_path));
+        let dirs = self.session_directories().await?;
+        let mut fallback = Vec::new();
+        for directory in &dirs {
+            if !directory.is_dir() {
+                continue;
+            }
+            let mut entries = tokio::fs::read_dir(directory).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                let session_path = entry.path();
+                if session_path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || !session_path.is_file()
+                {
+                    continue;
+                }
+                if session_path.file_stem().and_then(|s| s.to_str()) == Some(session_id) {
+                    if is_main_session(&session_path).await.unwrap_or(false) {
+                        return Ok(Some(session_path));
+                    }
+                    continue;
+                }
+                fallback.push(session_path);
+            }
+        }
+        for session_path in fallback {
+            if let Ok(probe) = probe_jsonl_session(&session_path).await {
+                if probe.is_main && probe.session_id.as_deref() == Some(session_id) {
+                    return Ok(Some(session_path));
+                }
             }
         }
         Ok(None)

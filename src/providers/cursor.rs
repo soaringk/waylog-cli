@@ -1,19 +1,29 @@
+use super::sqlite;
 use crate::error::{Result, WaylogError};
 use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-pub struct CursorProvider;
+pub struct CursorProvider {
+    include_subagents: bool,
+}
+
 impl CursorProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            include_subagents: false,
+        }
     }
+
+    pub fn with_include_subagents(mut self, include_subagents: bool) -> Self {
+        self.include_subagents = include_subagents;
+        self
+    }
+
     fn database_path(&self) -> Result<PathBuf> {
         #[cfg(target_os = "macos")]
         let directory = path::home_dir()?.join("Library/Application Support");
@@ -28,21 +38,62 @@ impl CursorProvider {
         Ok(directory.join("Cursor/User/globalStorage/state.vscdb"))
     }
 }
+
 fn database_error(error: rusqlite::Error) -> WaylogError {
     WaylogError::Internal(format!("Cursor database: {error}"))
 }
-fn timestamp(value: Option<&Value>) -> Option<DateTime<Utc>> {
-    let value = value?;
-    value
-        .as_i64()
-        .and_then(DateTime::from_timestamp_millis)
-        .or_else(|| {
-            value
-                .as_str()
-                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-                .map(|time| time.with_timezone(&Utc))
-        })
+
+fn is_subagent_composer(
+    connection: &rusqlite::Connection,
+    session_id: &str,
+) -> std::result::Result<bool, rusqlite::Error> {
+    if sqlite::table_exists(connection, "composerHeaders")? {
+        let columns = sqlite::table_columns(connection, "composerHeaders")?;
+        let is_subagent = if columns.contains("isSubagent") {
+            "isSubagent"
+        } else {
+            "0"
+        };
+        if let Some((raw, subagent)) = connection
+            .query_row(
+                &format!(
+                    "SELECT CAST(value AS TEXT), {is_subagent} FROM composerHeaders WHERE composerId = ?1"
+                ),
+                [session_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+        {
+            if subagent
+                || serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("isSubagent").and_then(Value::as_bool))
+                    == Some(true)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let state_key = format!("composerData:{session_id}");
+    if let Some(raw) = connection
+        .query_row(
+            "SELECT CAST(value AS TEXT) FROM cursorDiskKV WHERE key = ?1",
+            [&state_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        if serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("isSubagent").and_then(Value::as_bool))
+            == Some(true)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
+
 fn lexical_text(value: &Value) -> String {
     match value.get("type").and_then(Value::as_str) {
         Some("text") => value
@@ -58,18 +109,19 @@ fn lexical_text(value: &Value) -> String {
             .unwrap_or_default(),
     }
 }
+
 fn bubble_text(bubble: &Value) -> Result<String> {
     if let Some(text) = bubble
         .get("text")
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.trim().is_empty())
     {
         return Ok(text.into());
     }
     if let Some(rich) = bubble
         .get("richText")
         .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
+        .filter(|text| !text.trim().is_empty())
     {
         let rich: Value = serde_json::from_str(rich)?;
         return Ok(lexical_text(rich.get("root").unwrap_or(&rich)));
@@ -77,17 +129,80 @@ fn bubble_text(bubble: &Value) -> Result<String> {
     Ok(String::new())
 }
 
+fn extract_header_bubble_ids(value: &Value) -> Vec<String> {
+    let items = value
+        .as_array()
+        .or_else(|| value.get("headers").and_then(Value::as_array))
+        .or_else(|| {
+            value
+                .get("fullConversationHeadersOnly")
+                .and_then(Value::as_array)
+        });
+    items
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.get("bubbleId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Provider for CursorProvider {
     fn name(&self) -> &str {
         "cursor"
     }
+
     fn is_project_scoped(&self) -> bool {
         false
     }
+
     fn has_history(&self) -> bool {
         self.database_path().is_ok_and(|file| file.is_file())
     }
+
+    async fn find_session(&self, _: &Path, session_id: &str) -> Result<Option<PathBuf>> {
+        let file = self.database_path()?;
+        if !file.is_file() {
+            return Ok(None);
+        }
+        let connection = sqlite::open_readonly(&file).map_err(database_error)?;
+        if !sqlite::table_exists(&connection, "cursorDiskKV").map_err(database_error)? {
+            return Ok(None);
+        }
+        let bubble_start = format!("bubbleId:{session_id}:");
+        let bubble_end = format!("bubbleId:{session_id};");
+        let state_key = format!("composerData:{session_id}");
+        let mut found: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cursorDiskKV WHERE (key >= ?1 AND key < ?2) OR key = ?3)",
+                [&bubble_start, &bubble_end, &state_key],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        if !found && sqlite::table_exists(&connection, "composerHeaders").map_err(database_error)? {
+            found = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM composerHeaders WHERE composerId = ?1)",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(database_error)?;
+        }
+        if !found {
+            return Ok(None);
+        }
+        if !self.include_subagents
+            && is_subagent_composer(&connection, session_id).map_err(database_error)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
     async fn get_all_sessions(&self, _: &Path) -> Result<Vec<PathBuf>> {
         let file = self.database_path()?;
         Ok(if file.is_file() {
@@ -96,9 +211,11 @@ impl Provider for CursorProvider {
             Vec::new()
         })
     }
+
     async fn get_all_local_sessions(&self) -> Result<Vec<PathBuf>> {
         self.get_all_sessions(Path::new("")).await
     }
+
     async fn select_source_paths(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         Ok(paths
             .into_iter()
@@ -110,6 +227,7 @@ impl Provider for CursorProvider {
             })
             .collect())
     }
+
     async fn parse_session(&self, file: &Path) -> Result<ChatSession> {
         let mut sessions = self.parse_sessions(file, None).await?;
         if sessions.len() != 1 {
@@ -117,45 +235,47 @@ impl Provider for CursorProvider {
         }
         sessions.remove(0)
     }
+
     async fn parse_sessions(
         &self,
         file: &Path,
         session_id: Option<&str>,
     ) -> Result<Vec<Result<ChatSession>>> {
-        let connection = Connection::open_with_flags(
-            file,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(database_error)?;
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(database_error)?;
+        let connection = sqlite::open_readonly(file).map_err(database_error)?;
         // One snapshot keeps headers and bubbles consistent while Cursor is writing.
         connection.execute_batch("BEGIN").map_err(database_error)?;
-        let has_headers: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='composerHeaders')", [], |row| row.get(0)).map_err(database_error)?;
+
+        if !sqlite::table_exists(&connection, "cursorDiskKV").map_err(database_error)? {
+            return Ok(Vec::new());
+        }
+
         let mut headers = BTreeMap::new();
-        if has_headers {
-            let mut columns_query = connection
-                .prepare("PRAGMA table_info(composerHeaders)")
-                .map_err(database_error)?;
-            let columns = columns_query
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(database_error)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(database_error)?;
-            let created = if columns.iter().any(|column| column == "createdAt") {
+        if sqlite::table_exists(&connection, "composerHeaders").map_err(database_error)? {
+            let columns =
+                sqlite::table_columns(&connection, "composerHeaders").map_err(database_error)?;
+            let is_subagent = if columns.contains("isSubagent") {
+                "isSubagent"
+            } else {
+                "0"
+            };
+            let created = if columns.contains("createdAt") {
                 "createdAt"
             } else {
                 "NULL"
             };
-            let updated = if columns.iter().any(|column| column == "lastUpdatedAt") {
+            let updated = if columns.contains("lastUpdatedAt") {
                 "lastUpdatedAt"
             } else {
                 "NULL"
             };
-            let mut query = connection.prepare(&format!("SELECT composerId, CAST(value AS TEXT), isSubagent, {created}, {updated} FROM composerHeaders")).map_err(database_error)?;
+            let mut query = connection
+                .prepare(&format!(
+                    "SELECT composerId, CAST(value AS TEXT), {is_subagent}, {created}, {updated} \
+                     FROM composerHeaders WHERE (?1 IS NULL OR composerId = ?1)"
+                ))
+                .map_err(database_error)?;
             let rows = query
-                .query_map([], |row| {
+                .query_map([session_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -167,47 +287,116 @@ impl Provider for CursorProvider {
                 .map_err(database_error)?;
             for row in rows {
                 let (id, raw, subagent, created, updated) = row.map_err(database_error)?;
-                if session_id.is_none_or(|selected| selected == id) {
-                    headers.insert(id, (raw, subagent, created, updated));
+                headers.insert(id, (raw, subagent, created, updated));
+            }
+        }
+
+        let mut states = BTreeMap::new();
+        {
+            let (sql, param) = match session_id {
+                Some(selected) => (
+                    "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV WHERE key = ?1",
+                    Some(format!("composerData:{selected}")),
+                ),
+                None => (
+                    "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV \
+                     WHERE key >= 'composerData:' AND key < 'composerData;'",
+                    None,
+                ),
+            };
+            let mut state_query = connection.prepare(sql).map_err(database_error)?;
+            let map_row =
+                |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            let state_rows = match param.as_deref() {
+                Some(key) => state_query.query_map([key], map_row),
+                None => state_query.query_map([], map_row),
+            }
+            .map_err(database_error)?;
+            for row in state_rows {
+                let (key, raw) = row.map_err(database_error)?;
+                if let Some(id) = key.strip_prefix("composerData:") {
+                    states.insert(id.to_string(), raw);
                 }
             }
         }
-        let mut states = BTreeMap::new();
-        let mut state_query = connection.prepare("SELECT key, CAST(value AS TEXT) FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'").map_err(database_error)?;
-        let state_rows = state_query
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(database_error)?;
-        for row in state_rows {
-            let (key, raw) = row.map_err(database_error)?;
-            let id = &key["composerData:".len()..];
-            if session_id.is_none_or(|selected| selected == id) {
-                states.insert(id.to_string(), raw);
+
+        // Latest Cursor (_v: 18) pages conversation turn headers into
+        // `composerConvHeaders:<composerId>:<chunkIndex>` instead of inlining them.
+        let mut chunked_headers: BTreeMap<String, Vec<(Option<u64>, String, String)>> =
+            BTreeMap::new();
+        {
+            let (prefix_start, prefix_end) = match session_id {
+                Some(selected) => (
+                    format!("composerConvHeaders:{selected}:"),
+                    format!("composerConvHeaders:{selected};"),
+                ),
+                None => (
+                    "composerConvHeaders:".to_string(),
+                    "composerConvHeaders;".to_string(),
+                ),
+            };
+            let mut chunk_query = connection
+                .prepare(
+                    "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV \
+                     WHERE key >= ?1 AND key < ?2 ORDER BY key",
+                )
+                .map_err(database_error)?;
+            let chunk_rows = chunk_query
+                .query_map([&prefix_start, &prefix_end], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(database_error)?;
+            for row in chunk_rows {
+                let (key, raw) = row.map_err(database_error)?;
+                let Some((id, chunk)) = key
+                    .strip_prefix("composerConvHeaders:")
+                    .and_then(|rest| rest.split_once(':'))
+                else {
+                    continue;
+                };
+                chunked_headers.entry(id.into()).or_default().push((
+                    chunk.parse::<u64>().ok(),
+                    chunk.to_string(),
+                    raw,
+                ));
             }
         }
+
         let mut conversations: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        let mut query = connection.prepare("SELECT key, CAST(value AS TEXT) FROM cursorDiskKV WHERE key >= 'bubbleId:' AND key < 'bubbleId;' ORDER BY rowid").map_err(database_error)?;
-        let rows = query
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(database_error)?;
-        for row in rows {
-            let (key, raw) = row.map_err(database_error)?;
-            let Some((id, bubble_id)) = key
-                .strip_prefix("bubbleId:")
-                .and_then(|key| key.split_once(':'))
-            else {
-                continue;
+        {
+            let (prefix_start, prefix_end) = match session_id {
+                Some(selected) => (
+                    format!("bubbleId:{selected}:"),
+                    format!("bubbleId:{selected};"),
+                ),
+                None => ("bubbleId:".to_string(), "bubbleId;".to_string()),
             };
-            if session_id.is_none_or(|selected| selected == id) {
+            let mut query = connection
+                .prepare(
+                    "SELECT key, CAST(value AS TEXT) FROM cursorDiskKV \
+                     WHERE key >= ?1 AND key < ?2 ORDER BY rowid",
+                )
+                .map_err(database_error)?;
+            let rows = query
+                .query_map([&prefix_start, &prefix_end], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(database_error)?;
+            for row in rows {
+                let (key, raw) = row.map_err(database_error)?;
+                let Some((id, bubble_id)) = key
+                    .strip_prefix("bubbleId:")
+                    .and_then(|key| key.split_once(':'))
+                else {
+                    continue;
+                };
                 conversations
                     .entry(id.into())
                     .or_default()
                     .push((bubble_id.into(), raw));
             }
         }
+
         let ids: BTreeSet<_> = conversations
             .keys()
             .chain(states.keys())
@@ -238,59 +427,63 @@ impl Provider for CursorProvider {
                     })
                     .transpose()?;
                 let header = header.as_ref();
-                if state.is_some_and(|state| {
+                let is_subagent = state.is_some_and(|state| {
                     state.get("isSubagent").and_then(Value::as_bool) == Some(true)
                 }) || header.is_some_and(|(metadata, subagent)| {
                     *subagent || metadata.get("isSubagent").and_then(Value::as_bool) == Some(true)
-                }) {
+                });
+                if !self.include_subagents && is_subagent {
                     return Ok(None);
                 }
+
                 let mut bubbles = conversations
                     .remove(&id)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(bubble_id, raw)| Ok((bubble_id, serde_json::from_str::<Value>(&raw)?)))
                     .collect::<Result<Vec<_>>>()?;
-                if bubbles.is_empty() {
-                    if let Some(legacy) = state
-                        .and_then(|state| state.get("conversation"))
-                        .and_then(Value::as_array)
-                    {
-                        bubbles = legacy
-                            .iter()
-                            .enumerate()
-                            .map(|(index, bubble)| {
-                                (
-                                    bubble
-                                        .get("bubbleId")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| index.to_string()),
-                                    bubble.clone(),
-                                )
-                            })
-                            .collect();
+
+                let mut ordered_ids = Vec::new();
+                if let Some(mut chunks) = chunked_headers.remove(&id) {
+                    chunks.sort_by(|(num_a, str_a, _), (num_b, str_b, _)| {
+                        (num_a.is_none(), num_a.unwrap_or(u64::MAX), str_a).cmp(&(
+                            num_b.is_none(),
+                            num_b.unwrap_or(u64::MAX),
+                            str_b,
+                        ))
+                    });
+                    for (_, _, raw_chunk) in chunks {
+                        let parsed_chunk: Value = serde_json::from_str(&raw_chunk)?;
+                        ordered_ids.extend(extract_header_bubble_ids(&parsed_chunk));
                     }
                 }
-                if let Some(order) = state
-                    .and_then(|state| state.get("fullConversationHeadersOnly"))
-                    .and_then(Value::as_array)
-                {
-                    let positions: BTreeMap<&str, usize> = order
+                if ordered_ids.is_empty() {
+                    if let Some(order) = state.and_then(|s| s.get("fullConversationHeadersOnly")) {
+                        ordered_ids.extend(extract_header_bubble_ids(order));
+                    }
+                }
+
+                if !ordered_ids.is_empty() {
+                    let positions: BTreeMap<&str, usize> = ordered_ids
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, header)| {
-                            header
-                                .get("bubbleId")
-                                .and_then(Value::as_str)
-                                .map(|id| (id, index))
-                        })
+                        .map(|(index, bubble_id)| (bubble_id.as_str(), index))
                         .collect();
-                    bubbles.retain(|(id, _)| positions.contains_key(id.as_str()));
-                    bubbles.sort_by_key(|(id, _)| {
-                        positions.get(id.as_str()).copied().unwrap_or(usize::MAX)
+                    bubbles.retain(|(bubble_id, _)| positions.contains_key(bubble_id.as_str()));
+                    bubbles.sort_by_key(|(bubble_id, _)| {
+                        positions
+                            .get(bubble_id.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX)
                     });
+                } else if bubbles
+                    .iter()
+                    .all(|(_, bubble)| parse_timestamp_value(bubble.get("createdAt")).is_some())
+                {
+                    bubbles
+                        .sort_by_key(|(_, bubble)| parse_timestamp_value(bubble.get("createdAt")));
                 }
+
                 let mut messages = Vec::new();
                 let mut model = None;
                 for (_, bubble) in bubbles {
@@ -303,30 +496,28 @@ impl Provider for CursorProvider {
                         model = bubble
                             .pointer("/modelInfo/modelName")
                             .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
                             .map(str::to_string);
                     } else if let Some(recorded) = bubble
                         .pointer("/modelInfo/modelName")
                         .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
                     {
                         model = Some(recorded.into());
                     }
-                    let time = timestamp(bubble.get("createdAt"));
+                    let time = parse_timestamp_value(bubble.get("createdAt"));
                     let tokens = bubble.get("tokenCount").and_then(|count| {
-                        let input = count
-                            .get("inputTokens")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| u32::try_from(value).ok())
-                            .unwrap_or(0);
-                        let output = count
-                            .get("outputTokens")
-                            .and_then(Value::as_u64)
-                            .and_then(|value| u32::try_from(value).ok())
-                            .unwrap_or(0);
-                        (input != 0 || output != 0).then_some(TokenUsage {
-                            input,
-                            output,
-                            cached: 0,
-                        })
+                        TokenUsage::non_zero(
+                            count
+                                .get("inputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            count
+                                .get("outputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            0,
+                        )
                     });
                     let mut metadata = MessageMetadata {
                         model: model.clone(),
@@ -371,23 +562,21 @@ impl Provider for CursorProvider {
                             message.metadata.model = model.clone();
                             message.metadata.tokens = metadata.tokens.clone();
                             messages.push(message);
-                            if matches!(
-                                native.get("status").and_then(Value::as_str),
-                                Some("completed" | "error")
-                            ) {
-                                if let Some(result) = result {
-                                    let mut payload = serde_json::json!({"content": result});
-                                    if let Some(call_id) = call_id {
-                                        payload["tool_use_id"] = Value::String(call_id.into());
-                                    }
-                                    if native.get("status").and_then(Value::as_str) == Some("error")
-                                    {
-                                        payload["is_error"] = Value::Bool(true);
-                                    }
-                                    let mut message = ChatMessage::tool(None, payload);
-                                    message.metadata.model = model.clone();
-                                    messages.push(message);
+                            if let Some(result) = result.filter(|v| !v.is_null()) {
+                                let mut payload = serde_json::json!({"content": result});
+                                if let Some(call_id) = call_id {
+                                    payload["tool_use_id"] = Value::String(call_id.into());
                                 }
+                                if let Some(is_error) = native
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .and_then(status_is_error)
+                                {
+                                    payload["is_error"] = Value::Bool(is_error);
+                                }
+                                let mut message = ChatMessage::tool(None, payload);
+                                message.metadata.model = model.clone();
+                                messages.push(message);
                             }
                         }
                     }
@@ -402,9 +591,11 @@ impl Provider for CursorProvider {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or_default(),
-                    started_at: timestamp(metadata.and_then(|metadata| metadata.get("createdAt")))
-                        .or(first),
-                    updated_at: timestamp(
+                    started_at: parse_timestamp_value(
+                        metadata.and_then(|metadata| metadata.get("createdAt")),
+                    )
+                    .or(first),
+                    updated_at: parse_timestamp_value(
                         metadata.and_then(|metadata| metadata.get("lastUpdatedAt")),
                     )
                     .or(last),
@@ -435,16 +626,23 @@ impl Provider for CursorProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+
     fn fixture(file: &Path, headers: bool) -> Connection {
         let connection = Connection::open(file).unwrap();
         connection
             .execute_batch("CREATE TABLE cursorDiskKV (key TEXT UNIQUE, value BLOB)")
             .unwrap();
         if headers {
-            connection.execute_batch("CREATE TABLE composerHeaders (composerId TEXT, value TEXT, isSubagent INTEGER)").unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE composerHeaders (composerId TEXT, value TEXT, isSubagent INTEGER)",
+                )
+                .unwrap();
         }
         connection
     }
+
     fn insert(connection: &Connection, key: &str, bubble: Value) {
         connection
             .execute(
@@ -453,6 +651,7 @@ mod tests {
             )
             .unwrap();
     }
+
     #[tokio::test]
     async fn imports_all_composers_read_only_preserving_text_models_and_missing_times() {
         let directory = tempfile::tempdir().unwrap();
@@ -480,7 +679,7 @@ mod tests {
         insert(
             &connection,
             "bubbleId:b:1",
-            serde_json::json!({"type":1,"richText":r#"{"root":{"children":[{"type":"text","text":"rich  "},{"type":"linebreak"}]}}"#}),
+            serde_json::json!({"type":1,"text":"   ","richText":r#"{"root":{"children":[{"type":"text","text":"rich  "},{"type":"linebreak"}]}}"#}),
         );
         insert(
             &connection,
@@ -509,7 +708,19 @@ mod tests {
         assert!(sessions[1].messages[0].timestamp.is_none());
         assert!(provider.parse_session(&file).await.is_err());
         assert_eq!(before, std::fs::read(&file).unwrap());
+
+        // Including subagents exposes the child composer.
+        let with_subagents = CursorProvider::new()
+            .with_include_subagents(true)
+            .parse_sessions(&file, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(with_subagents.len(), 3);
     }
+
     #[tokio::test]
     async fn supports_database_without_optional_headers_and_does_not_create_missing_database() {
         let directory = tempfile::tempdir().unwrap();
@@ -536,6 +747,7 @@ mod tests {
             .is_err());
         assert!(!missing.exists());
     }
+
     #[tokio::test]
     async fn native_order_preserves_reasoning_and_tool_only_bubbles() {
         let directory = tempfile::tempdir().unwrap();
@@ -599,6 +811,89 @@ mod tests {
             Some("selected")
         );
     }
+
+    #[tokio::test]
+    async fn supports_chunked_conv_headers_and_never_wipes_bubbles_on_empty_inline_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("state.vscdb");
+        let connection = fixture(&file, true);
+        connection
+            .execute_batch("ALTER TABLE composerHeaders ADD COLUMN createdAt INTEGER; ALTER TABLE composerHeaders ADD COLUMN lastUpdatedAt INTEGER;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO composerHeaders VALUES ('v18','{}',0,1000,2000)",
+                [],
+            )
+            .unwrap();
+        // Empty inline headers + chunked composerConvHeaders (latest _v: 18 layout).
+        insert(
+            &connection,
+            "composerData:v18",
+            serde_json::json!({"_v": 18, "fullConversationHeadersOnly": []}),
+        );
+        insert(
+            &connection,
+            "composerConvHeaders:v18:000000",
+            serde_json::json!([{"bubbleId": "b-user"}]),
+        );
+        insert(
+            &connection,
+            "composerConvHeaders:v18:000001",
+            serde_json::json!({"headers": [{"bubbleId": "b-answer"}]}),
+        );
+        insert(
+            &connection,
+            "bubbleId:v18:b-answer",
+            serde_json::json!({"type":2,"text":"second"}),
+        );
+        insert(
+            &connection,
+            "bubbleId:v18:b-user",
+            serde_json::json!({"type":1,"text":"first"}),
+        );
+
+        // Composer with empty fullConversationHeadersOnly and NO chunked headers falls back to createdAt order.
+        insert(
+            &connection,
+            "composerData:empty-hdr",
+            serde_json::json!({"fullConversationHeadersOnly": []}),
+        );
+        insert(
+            &connection,
+            "bubbleId:empty-hdr:late",
+            serde_json::json!({"type":2,"text":"later","createdAt":"2026-06-01T00:00:05Z"}),
+        );
+        insert(
+            &connection,
+            "bubbleId:empty-hdr:early",
+            serde_json::json!({"type":1,"text":"earlier","createdAt":"2026-06-01T00:00:01Z"}),
+        );
+        drop(connection);
+
+        let v18 = CursorProvider::new()
+            .parse_sessions(&file, Some("v18"))
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(v18.messages.len(), 2);
+        assert_eq!(v18.messages[0].content, "first");
+        assert_eq!(v18.messages[1].content, "second");
+        assert_eq!(v18.started_at.unwrap().timestamp_millis(), 1000);
+        assert_eq!(v18.updated_at.unwrap().timestamp_millis(), 2000);
+
+        let fallback = CursorProvider::new()
+            .parse_sessions(&file, Some("empty-hdr"))
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(fallback.messages.len(), 2);
+        assert_eq!(fallback.messages[0].content, "earlier");
+        assert_eq!(fallback.messages[1].content, "later");
+    }
+
     #[tokio::test]
     async fn reads_committed_wal_and_excludes_sqlite_sidecars_from_directory_import() {
         let directory = tempfile::tempdir().unwrap();
@@ -628,28 +923,58 @@ mod tests {
         assert_eq!(selected, vec![file]);
         drop(connection);
     }
+
     #[tokio::test]
-    async fn imports_inline_legacy_conversation_and_header_column_dates() {
+    async fn sorts_v18_chunks_numerically_and_detects_subagent_composers() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("state.vscdb");
         let connection = fixture(&file, true);
-        connection.execute_batch("ALTER TABLE composerHeaders ADD COLUMN createdAt INTEGER; ALTER TABLE composerHeaders ADD COLUMN lastUpdatedAt INTEGER;").unwrap();
         connection
-            .execute(
-                "INSERT INTO composerHeaders VALUES ('legacy','{}',0,1000,2000)",
-                [],
-            )
+            .execute("INSERT INTO composerHeaders VALUES ('child','{}',1)", [])
             .unwrap();
         insert(
             &connection,
-            "composerData:legacy",
-            serde_json::json!({"conversation":[{"type":1,"text":"old request"},{"type":2,"text":"old answer"}]}),
+            "composerData:num-chunks",
+            serde_json::json!({"_v": 18, "fullConversationHeadersOnly": []}),
         );
+        // Unpadded chunk indices 1, 2, 10 would mis-order under lexicographic key sorting.
+        insert(
+            &connection,
+            "composerConvHeaders:num-chunks:10",
+            serde_json::json!([{"bubbleId": "b10"}]),
+        );
+        insert(
+            &connection,
+            "composerConvHeaders:num-chunks:2",
+            serde_json::json!([{"bubbleId": "b2"}]),
+        );
+        insert(
+            &connection,
+            "composerConvHeaders:num-chunks:1",
+            serde_json::json!([{"bubbleId": "b1"}]),
+        );
+        for (bid, txt) in [("b1", "one"), ("b2", "two"), ("b10", "ten")] {
+            insert(
+                &connection,
+                &format!("bubbleId:num-chunks:{bid}"),
+                serde_json::json!({"type": 1, "text": txt}),
+            );
+        }
+        assert!(is_subagent_composer(&connection, "child").unwrap());
+        assert!(!is_subagent_composer(&connection, "num-chunks").unwrap());
         drop(connection);
-        let session = CursorProvider::new().parse_session(&file).await.unwrap();
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.messages[1].content, "old answer");
-        assert_eq!(session.started_at.unwrap().timestamp_millis(), 1000);
-        assert_eq!(session.updated_at.unwrap().timestamp_millis(), 2000);
+
+        let ordered = CursorProvider::new()
+            .parse_sessions(&file, Some("num-chunks"))
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let texts: Vec<&str> = ordered
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(texts, vec!["one", "two", "ten"]);
     }
 }

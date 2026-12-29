@@ -5,6 +5,9 @@
 - Test observed provider formats; their storage evolves independently of WayLog.
 - A role-keyed parser silently drops every type it does not name. Readable reasoning and tool records need coverage independent of role-tagged messages.
 - Provider histories replay other sessions verbatim, so metadata found anywhere in a file may belong to a session being continued. Take identity from the first record.
+- Opening a live SQLite database with `immutable=1` silently hides uncheckpointed `-wal` rows; detect `-wal` first and switch to `mode=ro` with `busy_timeout`.
+- Reading JSONL via `BufRead::lines` aborts the whole session on a mid-write truncated multibyte UTF-8 sequence at EOF; read raw bytes with `read_until(b'\n')`.
+- Exporting harness-injected `developer`/`system` or wrapper `user` blocks fragments assistant turns and hijacks generated titles/filenames; validate rendered exports against real app sessions to catch noise that synthetic unit tests miss.
 - Put targeted lookup in the provider that understands the storage, not in a scan over every session.
 
 ## Verifying an export

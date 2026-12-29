@@ -1,15 +1,14 @@
 use super::jsonl::JsonlReader;
+use super::sqlite;
 use crate::error::{Result, WaylogError};
 use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -65,6 +64,19 @@ impl Provider for AntigravityProvider {
 
     fn is_project_scoped(&self) -> bool {
         false
+    }
+
+    async fn find_session(&self, _: &Path, session_id: &str) -> Result<Option<PathBuf>> {
+        let data_dir = self.data_dir()?;
+        if !data_dir.exists() {
+            return Ok(None);
+        }
+        if !self.include_subagents
+            && Self::subagent_conversation_ids(&data_dir).contains(session_id)
+        {
+            return Ok(None);
+        }
+        Ok(self.transcript_path_for_conversation(session_id).await)
     }
 
     async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
@@ -152,6 +164,14 @@ impl Provider for AntigravityProvider {
     }
 
     async fn select_source_paths(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+        let full_transcripts: HashSet<&Path> = paths
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == "transcript_full.jsonl")
+            })
+            .map(PathBuf::as_path)
+            .collect();
         let mut subagent_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
         Ok(paths
             .iter()
@@ -162,7 +182,8 @@ impl Provider for AntigravityProvider {
                     || (path
                         .file_name()
                         .is_some_and(|name| name == "transcript.jsonl")
-                        && !paths.contains(&path.with_file_name("transcript_full.jsonl")));
+                        && !full_transcripts
+                            .contains(path.with_file_name("transcript_full.jsonl").as_path()));
                 if !is_preferred {
                     return false;
                 }
@@ -209,44 +230,13 @@ impl AntigravityProvider {
     fn read_subagent_conversation_ids(
         db_path: &Path,
     ) -> std::result::Result<HashSet<String>, rusqlite::Error> {
-        let connection = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        let connection = sqlite::open_readonly(db_path)?;
 
         let mut subagents = HashSet::new();
-        let has_table = |name: &str| -> std::result::Result<bool, rusqlite::Error> {
-            connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [name],
-                |row| row.get(0),
-            )
-        };
 
-        if has_table("conversation_summaries")? {
-            let mut columns_query =
-                connection.prepare("PRAGMA table_info(conversation_summaries)")?;
-            let columns: HashSet<String> = columns_query
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<std::result::Result<_, _>>()?;
-
-            let mut predicates = Vec::new();
-            if columns.contains("parent_conversation_id") {
-                predicates
-                    .push("(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')");
-            }
-            if columns.contains("nesting_depth") {
-                predicates.push("(nesting_depth > 0)");
-            }
-            if columns.contains("non_top_level") {
-                predicates.push("(non_top_level != 0)");
-            }
-            if columns.contains("spawner_conversation_id") {
-                predicates.push(
-                    "(spawner_conversation_id IS NOT NULL AND spawner_conversation_id != '')",
-                );
-            }
+        if sqlite::table_exists(&connection, "conversation_summaries")? {
+            let columns = sqlite::table_columns(&connection, "conversation_summaries")?;
+            let predicates = subagent_summary_predicates(&columns);
 
             if !predicates.is_empty() && columns.contains("conversation_id") {
                 let sql = format!(
@@ -264,12 +254,8 @@ impl AntigravityProvider {
             }
         }
 
-        if has_table("conversation_parents")? {
-            let mut columns_query =
-                connection.prepare("PRAGMA table_info(conversation_parents)")?;
-            let columns: HashSet<String> = columns_query
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<std::result::Result<_, _>>()?;
+        if sqlite::table_exists(&connection, "conversation_parents")? {
+            let columns = sqlite::table_columns(&connection, "conversation_parents")?;
             if columns.contains("conversation_id") && columns.contains("parent_id") {
                 let mut query = connection.prepare(
                     "SELECT conversation_id FROM conversation_parents \
@@ -371,39 +357,63 @@ impl AntigravityProvider {
         db_path: &Path,
         conversation_id: &str,
     ) -> std::result::Result<Option<PathBuf>, rusqlite::Error> {
-        let connection = Connection::open_with_flags(
-            db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        let connection = sqlite::open_readonly(db_path)?;
 
-        let has_table: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_table {
-            return Ok(None);
+        if sqlite::table_exists(&connection, "conversation_summaries")? {
+            let columns = sqlite::table_columns(&connection, "conversation_summaries")?;
+            if columns.contains("conversation_id") && columns.contains("workspace_uris") {
+                let raw_uris: Option<String> = connection
+                    .query_row(
+                        "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                        [conversation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(path) = raw_uris.as_deref().and_then(parse_workspace_uris) {
+                    return Ok(Some(path));
+                }
+            }
+            if columns.contains("conversation_id") && columns.contains("raw_summary") {
+                let raw_summary: Option<Vec<u8>> = connection
+                    .query_row(
+                        "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                        [conversation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(path) = raw_summary
+                    .as_deref()
+                    .and_then(workspace_path_from_raw_summary_proto)
+                {
+                    return Ok(Some(path));
+                }
+            }
         }
 
-        let mut columns_query = connection.prepare("PRAGMA table_info(conversation_summaries)")?;
-        let columns: HashSet<String> = columns_query
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<std::result::Result<_, _>>()?;
-        if !columns.contains("conversation_id") || !columns.contains("workspace_uris") {
-            return Ok(None);
+        if sqlite::table_exists(&connection, "conversations_fts")? {
+            let columns = sqlite::table_columns(&connection, "conversations_fts")?;
+            if columns.contains("conversation_id")
+                && columns.contains("workspace")
+                && columns.contains("chunk_index")
+            {
+                let workspace: Option<String> = connection
+                    .query_row(
+                        "SELECT workspace FROM conversations_fts \
+                         WHERE conversation_id = ?1 AND chunk_index = -1 LIMIT 1",
+                        [conversation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(path) = workspace.as_deref().and_then(workspace_uri_to_path) {
+                    return Ok(Some(path));
+                }
+            }
         }
 
-        let raw_uris: Option<String> = connection
-            .query_row(
-                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-                [conversation_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-
-        Ok(raw_uris.as_deref().and_then(parse_workspace_uris))
+        Ok(None)
     }
 
     async fn transcript_path_for_conversation(&self, conversation_id: &str) -> Option<PathBuf> {
@@ -423,6 +433,23 @@ impl AntigravityProvider {
         let transcript = log_dir.join("transcript.jsonl");
         transcript.exists().then_some(transcript)
     }
+}
+
+fn subagent_summary_predicates(columns: &HashSet<String>) -> Vec<&'static str> {
+    let mut predicates = Vec::new();
+    if columns.contains("parent_conversation_id") {
+        predicates.push("(parent_conversation_id IS NOT NULL AND parent_conversation_id != '')");
+    }
+    if columns.contains("nesting_depth") {
+        predicates.push("(nesting_depth > 0)");
+    }
+    if columns.contains("non_top_level") {
+        predicates.push("(non_top_level != 0)");
+    }
+    if columns.contains("spawner_conversation_id") {
+        predicates.push("(spawner_conversation_id IS NOT NULL AND spawner_conversation_id != '')");
+    }
+    predicates
 }
 
 fn parse_workspace_uris(raw: &str) -> Option<PathBuf> {
@@ -493,15 +520,6 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn transcript_location(path: &Path) -> Option<(&str, &Path)> {
     if !matches!(
         path.file_name()?.to_str()?,
@@ -523,15 +541,7 @@ fn transcript_location(path: &Path) -> Option<(&str, &Path)> {
 }
 
 fn user_request_text(content: String) -> String {
-    let mut remaining = content.as_str();
-    let mut requests = Vec::new();
-    while let Some((_, rest)) = remaining.split_once("<USER_REQUEST>") {
-        let Some((request, tail)) = rest.split_once("</USER_REQUEST>") else {
-            break;
-        };
-        requests.push(request);
-        remaining = tail;
-    }
+    let requests = extract_tag_bodies(&content, "<USER_REQUEST>", "</USER_REQUEST>", false);
     if requests.is_empty() {
         content
     } else {
@@ -546,12 +556,33 @@ struct HistoryEntry {
     conversation_id: Option<String>,
 }
 
+/// Extract the first workspace URI from `CascadeTrajectorySummary` protobuf field 9
+/// (repeated workspace message whose field 1 holds the URI string).
+fn workspace_path_from_raw_summary_proto(buf: &[u8]) -> Option<PathBuf> {
+    for nested in protobuf_bytes_fields(buf, 9)? {
+        for uri_bytes in protobuf_bytes_fields(nested, 1).unwrap_or_default() {
+            if let Some(path) = std::str::from_utf8(uri_bytes)
+                .ok()
+                .and_then(workspace_uri_to_path)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Deserialize)]
 struct AntigravityEvent {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     event_type: String,
+    #[serde(default)]
     source: String,
     created_at: Option<String>,
+    model: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
     content: Option<String>,
     thinking: Option<String>,
     tool_calls: Option<Vec<Value>>,
@@ -565,17 +596,29 @@ impl AntigravityEvent {
             _ => return Vec::new(),
         };
 
+        let is_assistant = matches!(role, MessageRole::Assistant(_));
+        let model = is_assistant
+            .then_some(self.model)
+            .flatten()
+            .filter(|m| !m.is_empty());
+        let tokens = is_assistant
+            .then(|| {
+                TokenUsage::non_zero(
+                    self.input_tokens.unwrap_or(0),
+                    self.output_tokens.unwrap_or(0),
+                    self.cache_read_tokens.unwrap_or(0),
+                )
+            })
+            .flatten();
+
         let content = self.content.unwrap_or_default();
         let content = if role == MessageRole::User {
             user_request_text(content)
         } else {
             content
         };
-        let timestamp = self
-            .created_at
-            .as_deref()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc));
+        let timestamp = self.created_at.as_deref().and_then(parse_rfc3339);
+        let thinking = self.thinking.filter(|text| !text.trim().is_empty());
 
         let tool_calls = self.tool_calls.unwrap_or_default();
         let tool_names = tool_calls
@@ -591,13 +634,13 @@ impl AntigravityEvent {
                 content,
                 metadata: MessageMetadata {
                     tool_calls: tool_names,
-                    thoughts: self.thinking.clone().into_iter().collect(),
+                    thoughts: thinking.clone().into_iter().collect(),
                     ..Default::default()
                 },
             });
         }
         if messages.is_empty() {
-            if let Some(thinking) = self.thinking.filter(|text| !text.is_empty()) {
+            if let Some(thinking) = thinking {
                 messages.push(ChatMessage::reasoning(timestamp, thinking));
             }
         }
@@ -606,6 +649,16 @@ impl AntigravityEvent {
                 .into_iter()
                 .map(|call| ChatMessage::tool(timestamp, call)),
         );
+        if is_assistant {
+            if let Some(model) = model {
+                for message in &mut messages {
+                    message.metadata.model = Some(model.clone());
+                }
+            }
+            if let Some(first) = messages.first_mut() {
+                first.metadata.tokens = tokens;
+            }
+        }
         messages
     }
 }
@@ -613,6 +666,7 @@ impl AntigravityEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -1051,5 +1105,112 @@ mod tests {
             None
         );
         assert_eq!(parse_workspace_uris("[]"), None);
+    }
+
+    #[tokio::test]
+    async fn resolves_workspace_from_raw_summary_proto_and_conversations_fts_and_finds_session_directly(
+    ) {
+        let temp_dir = TempDir::new().unwrap();
+        let data_dir = temp_dir.path();
+        let make_transcript = |id: &str| {
+            let logs = data_dir
+                .join("brain")
+                .join(id)
+                .join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript_full.jsonl");
+            std::fs::write(
+                &path,
+                concat!(
+                    r#"{"type":"METADATA_ONLY"}"#,
+                    "\n",
+                    r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi"}"#,
+                    "\n",
+                    r#"{"type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-xhigh","input_tokens":1200,"output_tokens":340,"cache_read_tokens":500,"content":"hello","thinking":"   ","tool_calls":[{"id":"c1","name":"read_file","arguments":{}}]}"#,
+                    "\n"
+                ),
+            )
+            .unwrap();
+            path
+        };
+
+        let proto_tx = make_transcript("from-proto");
+        let fts_tx = make_transcript("from-fts");
+
+        // Build CascadeTrajectorySummary field 9 -> nested message field 1 = "file:///Users/cody/proto-repo"
+        let uri_bytes = b"file:///Users/cody/proto-repo";
+        let mut ws_msg = vec![(1 << 3) | 2, uri_bytes.len() as u8];
+        ws_msg.extend_from_slice(uri_bytes);
+        let mut raw_summary = vec![(9 << 3) | 2, ws_msg.len() as u8];
+        raw_summary.extend_from_slice(&ws_msg);
+
+        let db_path = data_dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                workspace_uris TEXT,
+                raw_summary BLOB
+            );
+            CREATE TABLE conversations_fts (
+                conversation_id TEXT,
+                chunk_index INTEGER,
+                workspace TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('from-proto', '[]', ?1)",
+            [raw_summary],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations_fts VALUES ('from-fts', -1, 'file:///Users/cody/fts-repo')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
+        assert_eq!(
+            provider
+                .find_session(Path::new("/unused"), "from-proto")
+                .await
+                .unwrap(),
+            Some(proto_tx.clone())
+        );
+
+        let proto_session = provider.parse_session(&proto_tx).await.unwrap();
+        assert_eq!(
+            proto_session.project_path,
+            PathBuf::from("/Users/cody/proto-repo")
+        );
+        assert_eq!(proto_session.messages.len(), 3);
+        // Blank thinking must not emit empty thought entries.
+        assert!(proto_session.messages[1].metadata.thoughts.is_empty());
+        assert_eq!(
+            proto_session.messages[1].metadata.model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            proto_session.messages[1].metadata.tokens,
+            Some(TokenUsage {
+                input: 1200,
+                output: 340,
+                cached: 500,
+            })
+        );
+        // Tool call inherits model without duplicating step tokens.
+        assert_eq!(
+            proto_session.messages[2].metadata.model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert!(proto_session.messages[2].metadata.tokens.is_none());
+
+        let fts_session = provider.parse_session(&fts_tx).await.unwrap();
+        assert_eq!(
+            fts_session.project_path,
+            PathBuf::from("/Users/cody/fts-repo")
+        );
     }
 }

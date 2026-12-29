@@ -2,7 +2,7 @@
 
 ## Discovery
 
-- Never mutate provider-owned history; database-backed providers must use read-only connections.
+- Never mutate provider-owned history; database-backed providers must use `providers::sqlite::open_readonly` (canonicalizing symlinks, opening quiescent DBs with `mode=ro&immutable=1`, and opening live WAL DBs with `mode=ro`, `busy_timeout`, and `PRAGMA query_only = ON`) and probe optional columns/tables defensively.
 - Project-scoped providers must limit discovery to the requested project; application-wide providers must declare global scope and be scanned once per pull.
 - `--recursive` broadens lookup to visible descendant projects without changing the output root; `--hidden` is required to traverse hidden descendants, and `.waylog` output trees are always skipped.
 - `--all` discovers all local sessions across all projects directly from each provider's native data store, preserving each provider's subagent, auxiliary-file, and generation filtering while skipping filesystem walking.
@@ -14,8 +14,9 @@
 ## Parsing
 
 - Never fabricate content. Absent values stay `null`, timestamps never fall back to wall-clock time, and unreadable reasoning stays missing.
-- Skip isolated malformed JSONL lines and unterminated final EOF records with a warning; fail the session when a file has zero valid records and parse errors.
-- Replay provider-defined replacements, checkpoints, patches and rewinds before export. Do not sort surviving records by timestamp.
+- Skip isolated malformed JSONL lines and unterminated or truncated-UTF-8 final EOF records with a warning; fail the session when a file has zero valid records and parse errors.
+- Omit internal harness/system scaffolding that is invisible to humans in the provider's UI (such as Codex `developer` blocks and `<environment_context>` / `# AGENTS.md instructions`, DSH `system/message` & `developer/message`, WorkBuddy `<system-reminder>`), while reproducing human-authored and model-authored text verbatim.
+- Replay provider-defined active branches (`uuid`/`parentUuid`/`active-leaf`, Pi tree `id`/`parentId`), replacements, checkpoints, patches and rewinds before export. Do not sort surviving records by timestamp.
 - Reproduce provider text exactly. Add spacing around a record, never inside it; trailing whitespace can carry meaning.
 - Keep records in recorded order for every provider. Order is causal order: input arriving mid-turn must stay where it landed, or nothing explains why the assistant changed course.
 - One request is one message: join its text blocks. Only a block WayLog also exports, such as reasoning or a tool record, splits them.

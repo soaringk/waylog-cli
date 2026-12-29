@@ -3,6 +3,7 @@ use crate::exporter::{entries, project, Entry, ExportHeader, Part};
 use crate::providers::base::{AssistantOutput, ChatSession, MessageRole};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 use tokio::fs;
 
@@ -57,6 +58,43 @@ fn turn_record<'a>(entry: &Entry<'a>) -> TurnRecord<'a> {
 /// that result alongside it; every other step is a single record.
 fn part_record<'a>(records: &Part<'a>) -> PartRecord<'a> {
     let part = records[0];
+    let second = records.get(1).copied();
+    let is_tool = part.role == MessageRole::Assistant(AssistantOutput::Tool);
+    let tool = is_tool.then(|| {
+        let first_meta = part.metadata.tool.as_ref();
+        let second_meta = second.and_then(|msg| msg.metadata.tool.as_ref());
+        let tool_name = first_meta
+            .and_then(|meta| meta.tool_name.as_deref())
+            .or_else(|| second_meta.and_then(|meta| meta.tool_name.as_deref()));
+        let arguments = first_meta
+            .and_then(|meta| meta.arguments.as_ref())
+            .or_else(|| second_meta.and_then(|meta| meta.arguments.as_ref()));
+        let result = if let Some(second_msg) = second {
+            second_meta.map_or_else(
+                || Some(Value::String(second_msg.content.clone())),
+                |meta| meta.result.clone(),
+            )
+        } else {
+            first_meta.and_then(|meta| meta.result.clone())
+        };
+        let is_error = second_meta
+            .and_then(|meta| meta.is_error)
+            .or_else(|| first_meta.and_then(|meta| meta.is_error));
+        let tool_call_id = part
+            .metadata
+            .tool_call_id
+            .as_deref()
+            .or_else(|| second.and_then(|msg| msg.metadata.tool_call_id.as_deref()));
+
+        ToolPartFields {
+            tool_name,
+            arguments,
+            result,
+            is_error,
+            tool_call_id,
+        }
+    });
+
     PartRecord {
         kind: match part.role {
             MessageRole::Assistant(AssistantOutput::Reasoning) => "reasoning",
@@ -65,8 +103,7 @@ fn part_record<'a>(records: &Part<'a>) -> PartRecord<'a> {
         },
         timestamp: timestamp(part.timestamp.as_ref()),
         content: &part.content,
-        result: records.get(1).map(|result| result.content.as_str()),
-        tool_call_id: part.metadata.tool_call_id.as_deref(),
+        tool,
         model: part.metadata.model.as_deref(),
         tokens: part.metadata.tokens.as_ref().map(|tokens| TokenRecord {
             input: tokens.input,
@@ -114,11 +151,9 @@ struct PartRecord<'a> {
     timestamp: Option<String>,
     /// This step's own record: for a tool step, the call.
     content: &'a str,
-    /// What a tool call returned, present when an id matched a result to it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call_id: Option<&'a str>,
+    /// Structured fields present on every `tool` part (absent values stay null).
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    tool: Option<ToolPartFields<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +162,15 @@ struct PartRecord<'a> {
     tool_calls: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     thoughts: &'a [String],
+}
+
+#[derive(Serialize)]
+struct ToolPartFields<'a> {
+    tool_name: Option<&'a str>,
+    arguments: Option<&'a Value>,
+    result: Option<Value>,
+    is_error: Option<bool>,
+    tool_call_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -289,5 +333,70 @@ mod tests {
         assert_eq!(header.session_id.as_deref(), Some("session-1"));
         assert_eq!(header.message_count, Some(1));
         assert_eq!(header.include_tool_calls, Some(false));
+    }
+
+    #[test]
+    fn emits_unified_structured_tool_fields_for_paired_standalone_and_combined_tools() {
+        let ts = DateTime::parse_from_rfc3339("2026-08-14T01:02:03Z")
+            .ok()
+            .map(|value| value.with_timezone(&Utc));
+        let ag_call = ChatMessage::tool(
+            ts,
+            serde_json::json!({"name": "read_file", "args": {"Path": "src/main.rs"}}),
+        );
+        let qoder_call = ChatMessage::tool(
+            ts,
+            serde_json::json!({"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": "foo"}}),
+        );
+        let qoder_result = ChatMessage::tool(
+            ts,
+            serde_json::json!({"type": "tool_result", "tool_use_id": "t1", "content": "boom", "is_error": true}),
+        );
+        let opencode_combined = ChatMessage::tool(
+            ts,
+            serde_json::json!({
+                "type": "tool",
+                "tool": "read",
+                "callID": "oc-1",
+                "state": {"status": "completed", "input": {"path": "a.rs"}, "output": "fn main() {}"}
+            }),
+        );
+        let session = session(vec![
+            message(MessageRole::User, "inspect"),
+            ag_call,
+            qoder_call,
+            qoder_result,
+            opencode_combined,
+        ]);
+
+        let document: Value = serde_json::from_str(&generate(&session, true).unwrap()).unwrap();
+        let parts = document["turns"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+
+        // Antigravity standalone call keeps content and emits all 5 structured keys.
+        assert_eq!(parts[0]["kind"], "tool");
+        assert!(parts[0]["content"].as_str().unwrap().contains("read_file"));
+        assert_eq!(parts[0]["tool_name"], "read_file");
+        assert_eq!(
+            parts[0]["arguments"],
+            serde_json::json!({"Path": "src/main.rs"})
+        );
+        assert_eq!(parts[0]["result"], Value::Null);
+        assert_eq!(parts[0]["is_error"], Value::Null);
+        assert_eq!(parts[0]["tool_call_id"], Value::Null);
+
+        // Paired Qoder/Claude call + error result.
+        assert_eq!(parts[1]["tool_name"], "Grep");
+        assert_eq!(parts[1]["arguments"], serde_json::json!({"pattern": "foo"}));
+        assert_eq!(parts[1]["result"], "boom");
+        assert_eq!(parts[1]["is_error"], true);
+        assert_eq!(parts[1]["tool_call_id"], "t1");
+
+        // Combined OpenCode call + result in one record.
+        assert_eq!(parts[2]["tool_name"], "read");
+        assert_eq!(parts[2]["arguments"], serde_json::json!({"path": "a.rs"}));
+        assert_eq!(parts[2]["result"], "fn main() {}");
+        assert_eq!(parts[2]["is_error"], false);
+        assert_eq!(parts[2]["tool_call_id"], "oc-1");
     }
 }

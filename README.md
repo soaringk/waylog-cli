@@ -106,9 +106,9 @@ Markdown is the default because histories are mostly read by people. Programs sh
 
 Records stay in the order the provider wrote them, which is causal order: input sent while the assistant is working appears between assistant turns rather than folded into an earlier one. To read what the assistant said, take every `parts` entry whose `kind` is `message`.
 
-A `tool` part is one exchange: the call in `content` and what it returned in `result`, matched by `tool_call_id`. Providers batch parallel calls, so a result is matched by its id rather than by position. A tool record with no matching id keeps its own part, in recorded order, because nothing links it to a call. `message_count` counts the records a provider wrote, so a paired exchange counts as two.
+A `tool` part is one exchange: the call in `content` and structured fields (`tool_name`, `arguments`, `result`, `is_error`, `tool_call_id`) matched by `tool_call_id`. Providers batch parallel calls, so a result is matched by its id rather than by position. A tool record with no matching id keeps its own part, in recorded order, because nothing links it to a call. `message_count` counts the records a provider wrote, so a paired exchange counts as two.
 
-Do not recover structure by matching Markdown headings: message text can contain lines that look exactly like them, so extraction from Markdown is approximate by nature. `--format json` exists for that reason. Absent values stay `null`, and `result`, `model`, `tokens`, `tool_call_id`, `tool_calls`, and `thoughts` appear only when the provider recorded them.
+Do not recover structure by matching Markdown headings: message text can contain lines that look exactly like them, so extraction from Markdown is approximate by nature. `--format json` exists for that reason. Absent values stay `null`; `tool_name`, `arguments`, `result`, `is_error`, and `tool_call_id` appear on every `tool` part (with `null` when absent), while `model`, `tokens`, `tool_calls`, and `thoughts` appear only when the provider recorded them.
 
 Both formats hold the same content and use the same filename with a different extension, so one directory can hold both.
 
@@ -130,28 +130,35 @@ Providers encrypt or omit most verbatim chains of thought. WayLog exports only t
 
 | Provider | Status | Description |
 |----------|--------|-------------|
-| **Antigravity** | 🚧 Beta | CLI (`antigravity`), 2.0 (`antigravity-2`) and IDE (`antigravity-ide`); reads all conversations in each surface’s brain directory. |
-| **Claude Code** | 🚧 Beta | Supports `claude` CLI tool from Anthropic. |
-| **Gemini CLI** | 🚧 Beta | Supports Google's Gemini CLI tools. |
-| **Codex** | 🚧 Beta | Supports OpenAI Codex CLI. |
-| **OpenCode** | 🚧 Beta | Reads local SQLite sessions, supplied SQLite databases and official JSON session exports. |
-| **Cursor** | 🚧 Beta | Opens application-wide `state.vscdb` read-only and expands conversations with native ordering, reasoning and tools. |
-| **DeepSeek Harness** | 🚧 Beta | `dsh`; reads the newest project-scoped JSONL generation under `~/.dsh/sessions/`, including Zstandard compression and native compaction. |
-| **Grok Build** | 🚧 Beta | `grok`; reads project-scoped `updates.jsonl` and `summary.json` under `~/.grok/sessions/`, replaying streamed chunks and rewinds. |
-| **Qoder** | 🚧 Beta | Reads project-scoped Qoder IDE sessions from `~/.qoder/projects/`. |
+| **Antigravity** | 🚧 Beta | CLI (`antigravity`), 2.0 (`antigravity-2`) and IDE (`antigravity-ide`); reads conversations in each surface’s brain directory, preserving model and token metadata. |
+| **Claude Code** | 🚧 Beta | Reads `CLAUDE_CONFIG_DIR`, `~/.claude/projects/`, or `~/.config/claude/projects/`, replaying the active branch and deduplicating streaming usage. |
+| **Gemini CLI** | 🚧 Beta | Reads JSON snapshots and JSONL logs under `~/.gemini/tmp/`, replaying edits, patches, and rewinds. |
+| **Codex** | 🚧 Beta | Reads `~/.codex/sessions/` and `archived_sessions/` from `response_item` records with turn models and token usage. |
+| **OpenCode** | 🚧 Beta | Reads local SQLite sessions (WAL-safe read-only), supplied SQLite databases, and official JSON session exports. |
+| **Pi** | 🚧 Beta | `pi`; reads project-scoped JSONL sessions from `~/.pi/agent/sessions/`, replaying the active tree branch and pairing `toolCall`/`toolResult` records. |
+| **Cursor** | 🚧 Beta | Opens application-wide `state.vscdb` read-only (WAL-safe) and expands conversations with native ordering, reasoning, and tools. |
+| **Cursor CLI** | 🚧 Beta | `cursor-cli`; reads project-scoped `store.db` blobs under `~/.cursor/chats/`, following compaction chains, reasoning, and tool calls/results. |
+| **DeepSeek Harness** | 🚧 Beta | `dsh`; reads the newest project-scoped JSONL generation under `~/.dsh/sessions/`, including Zstandard compression and range surface replacement. |
+| **Grok Build** | 🚧 Beta | `grok`; reads project-scoped `updates.jsonl` under `~/.grok/sessions/`, replaying streamed chunks, coalesced tool updates, and rewinds. |
+| **Qoder** | 🚧 Beta | Reads project-scoped Qoder CLI/IDE JSONL sessions from `~/.qoder/projects/`, matching by recorded `cwd` (with `workspace-directories` fallback) and `active-leaf` branch selection. |
 | **QoderWork** | 🚧 Beta | Reads application-wide QoderWork tasks from `~/.qoderwork/projects/`. |
+| **WorkBuddy** | 🚧 Beta | `workbuddy`; reads project-scoped JSONL sessions under `~/.workbuddy-ai/projects/`, skipping soft-deleted tasks from `workbuddy.db` and stripping `<system-reminder>` scaffolding. |
 
-Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, limiting project pulls to the requested project and collecting all rollouts under `--all`. Worker subagents and automated approval/review rollouts (such as Guardian reviews) are skipped independently by default, and can be opted into separately with `--include-subagents` and `--include-auto-reviews`. Structured exports attribute assistant parts to the model recorded in their turn context. Event-only rollouts are also supported; when response items are available, their stream is used without adding duplicate event messages.
+`--include-subagents` opts into subagent sessions across providers that mark them (`antigravity*`, `codex`, `cursor`, `cursor-cli`, `dsh`, `gemini`, `grok`, `opencode`); by default subagents are skipped.
 
-Gemini reads JSON snapshots and replays JSONL replacements, checkpoints, patches and rewinds in provider order. When a legacy JSON snapshot and its matching JSONL successor coexist, discovery keeps the more complete snapshot until migration catches up; recorded edits and rewinds make the log authoritative even with fewer messages. Explicit `--source` files are always parsed as supplied. It uses nonempty `displayContent` when recorded, retains readable thoughts, and includes tool calls/results with `--include-tool-calls`. A missing or invalid time stays absent. The project path comes from `.project_root` when available; a hash is not a working directory. Subagent recordings are skipped.
+Codex scans both `~/.codex/sessions/` and `~/.codex/archived_sessions/`, limiting project pulls to the requested project and collecting all rollouts under `--all`. Worker subagents and automated approval/review rollouts (such as Guardian reviews) are skipped independently by default, and can be opted into separately with `--include-subagents` and `--include-auto-reviews`. Parsing uses `response_item` as the single source of truth (falling back to `compacted.replacement_history` when no prior records exist), omits internal `developer` messages and harness-injected `user` boilerplate so exports match human-visible turns, and attributes model and token usage from `turn_context` and `token_count`.
 
-JSONL parsers skip isolated malformed lines (and unfinished final records without a terminating newline) with a warning so valid records still export; files with zero valid records and parse errors fail that session and leave its previous export untouched. Pulls compare equal-count exports with freshly rendered content, so message edits and metadata changes also refresh them while unchanged exports stay untouched unless `--force` is passed. If an already exported conversation becomes empty after a rewind, its export is rewritten with no turns; unrelated files are untouched.
+Gemini reads JSON snapshots and JSONL logs, preferring `.jsonl` when both exist for the same session, and replays replacements, checkpoints, `$patch` updates (including tool status changes), and rewinds in provider order. Explicit `--source` files are always parsed as supplied. It uses nonempty `displayContent` when recorded, retains readable thoughts, and includes tool calls/results with `--include-tool-calls`. A missing or invalid time stays absent. The project path comes from `.project_root` when available; a hash is not a working directory.
 
-Claude-family source directories exclude subagent recordings. Explicit subagent/sidechain imports are rejected because they can reuse the parent session identity.
+JSONL parsers read at the byte level, tolerating isolated malformed lines or an unfinished final record (including truncated multibyte UTF-8 at EOF) with a warning so valid records still export; files with zero valid records and parse errors fail that session and leave its previous export untouched. Pulls compare equal-count exports with freshly rendered content, so message edits and metadata changes also refresh them while unchanged exports stay untouched unless `--force` is passed. If an already exported conversation becomes empty after a rewind, its export is rewritten with no turns; unrelated files are untouched.
+
+Claude-family source directories exclude subagent recordings; explicit subagent/sidechain imports are rejected because they can reuse the parent session identity. Active branch replay follows `uuid`/`parentUuid`/`logicalParentUuid` (and Qoder `active-leaf`), and streaming usage is deduplicated by `message.id`.
+
+DSH omits internal `system/message` and `developer/message` prompts so exports reflect the human-visible conversation.
 
 Qoder follows the current project. QoderWork tasks usually have no working directory, so `waylog pull --provider qoderwork` collects all QoderWork sessions into the current WayLog history.
 
-Antigravity’s surface roots are `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/` and `~/.gemini/antigravity-ide/`. Discovery is application-wide and skips child subagent conversations recorded in `conversation_summaries.db`; an unrecorded project path stays absent. Project paths are read from CLI `history.jsonl`, the last-conversation cache, or `workspace_uris` in `conversation_summaries.db`, and missing or unreadable project metadata does not prevent transcript export.
+Antigravity’s surface roots are `~/.gemini/antigravity-cli/`, `~/.gemini/antigravity/` and `~/.gemini/antigravity-ide/`. Discovery is application-wide and skips child subagent conversations recorded in `conversation_summaries.db` unless `--include-subagents` is set; an unrecorded project path stays absent. Project paths are read from CLI `history.jsonl`, `cache/last_conversations.json`, or `conversation_summaries.db`, and missing or unreadable project metadata does not prevent transcript export. Native `model` and token counts on `PLANNER_RESPONSE` events are preserved.
 
 For collected Antigravity histories, retain `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` beneath the copied surface root. Keep its `history.jsonl` or cache alongside `brain/` when project metadata is needed. Detached transcripts with an ambiguous identity are rejected. Metadata is read from the supplied tree.
 

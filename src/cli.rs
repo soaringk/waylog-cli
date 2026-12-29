@@ -41,7 +41,7 @@ pub enum ExportFormatArg {
 pub enum Commands {
     /// Pull chat history from providers
     Pull {
-        /// Provider: antigravity, antigravity-2, antigravity-ide, claude, codex, cursor, dsh, gemini, grok, opencode, qoder, qoderwork (default: all local histories)
+        /// Provider: antigravity, antigravity-2, antigravity-ide, claude, codex, cursor, cursor-cli, dsh, gemini, grok, opencode, pi, qoder, qoderwork, workbuddy (default: all local histories)
         #[arg(short, long)]
         provider: Option<String>,
 

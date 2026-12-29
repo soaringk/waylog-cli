@@ -1,14 +1,13 @@
-use super::jsonl::JsonlReader;
+use super::jsonl::{probe_jsonl, JsonlReader};
 use crate::error::Result;
 use crate::providers::base::*;
 use crate::utils::path;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct CodexProvider {
     data_dirs: Option<Vec<PathBuf>>,
@@ -87,9 +86,16 @@ impl Provider for CodexProvider {
                 if path.is_file()
                     && path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
                     && (stem == session_id || stem.ends_with(&format!("-{session_id}")))
-                    && self.probe_project_path(path, project_path).await?
                 {
-                    return Ok(Some(path.to_path_buf()));
+                    let (cwd, flags) = self.probe_session_meta(path).await?;
+                    if self.should_skip(flags) {
+                        continue;
+                    }
+                    if let Some(cwd) = cwd {
+                        if path::paths_equivalent(&cwd, project_path).await {
+                            return Ok(Some(path.to_path_buf()));
+                        }
+                    }
                 }
             }
         }
@@ -124,11 +130,31 @@ impl Provider for CodexProvider {
     }
 
     async fn parse_session(&self, file_path: &Path) -> Result<ChatSession> {
+        let (session, _) = self.parse_rollout(file_path).await?;
+        Ok(session)
+    }
+
+    async fn parse_sessions(
+        &self,
+        file_path: &Path,
+        session_id: Option<&str>,
+    ) -> Result<Vec<Result<ChatSession>>> {
+        let (session, flags) = self.parse_rollout(file_path).await?;
+        let filtered = (!self.should_skip(flags)).then_some(session);
+        Ok(single_session_result(filtered, session_id))
+    }
+
+    fn has_history(&self) -> bool {
+        self.data_dirs()
+            .is_ok_and(|directories| directories.iter().any(|directory| directory.is_dir()))
+    }
+}
+
+impl CodexProvider {
+    async fn parse_rollout(&self, file_path: &Path) -> Result<(ChatSession, SessionMetaFlags)> {
         let mut records = JsonlReader::open(file_path).await?;
 
         let mut messages = Vec::new();
-        let mut legacy_messages = Vec::new();
-        let mut completed_messages = Vec::new();
         let mut session_id = file_path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -138,115 +164,93 @@ impl Provider for CodexProvider {
         // A resumed or forked rollout replays the sessions it continues, so only the
         // first `session_meta` identifies this file.
         let mut identified = false;
+        let mut meta_flags = SessionMetaFlags::default();
         let mut current_model: Option<String> = None;
+        let mut token_watermark: usize = 0;
+        let mut last_total_tokens: Option<u64> = None;
 
         while let Some(event) = records.next::<CodexEvent>().await? {
             match event.event_type.as_str() {
                 "session_meta" if !identified => {
                     identified = true;
                     if let Some(payload) = event.payload {
+                        meta_flags = classify_session_meta(&payload);
                         if let Some(id) = payload
                             .get("id")
+                            .or_else(|| payload.get("session_id"))
                             .and_then(Value::as_str)
                             .filter(|id| !id.is_empty())
                         {
                             session_id = rollout_session_id(file_path, id);
                         }
-                        if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                        if let Some(cwd) = payload
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .filter(|cwd| !cwd.is_empty())
+                        {
                             session_project_path = PathBuf::from(cwd);
                         }
                     }
                 }
                 "turn_context" => {
-                    current_model = event
-                        .payload
-                        .as_ref()
-                        .and_then(|payload| payload.get("model"))
-                        .and_then(Value::as_str)
-                        .filter(|model| !model.is_empty())
-                        .map(str::to_string);
-                    if let Some(cwd) = event
-                        .payload
-                        .as_ref()
-                        .and_then(|payload| payload.get("cwd"))
-                        .and_then(Value::as_str)
-                    {
-                        session_project_path = PathBuf::from(cwd);
+                    // A new turn context starts a fresh turn boundary so subsequent token counts
+                    // never bleed backwards into an earlier turn that lacked usage events.
+                    token_watermark = messages.len();
+                    if let Some(payload) = event.payload.as_ref() {
+                        if let Some(model_val) = payload.get("model") {
+                            current_model = model_val
+                                .as_str()
+                                .filter(|model| !model.is_empty())
+                                .map(str::to_string);
+                        }
+                        if session_project_path.as_os_str().is_empty() {
+                            if let Some(cwd) = payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .filter(|cwd| !cwd.is_empty())
+                            {
+                                session_project_path = PathBuf::from(cwd);
+                            }
+                        }
                     }
                 }
                 "event_msg" => {
-                    if let Some(payload) = event.payload {
-                        let kind = payload.get("type").and_then(Value::as_str);
-                        if kind == Some("agent_message")
-                            && (payload.get("author").is_some()
-                                || payload.get("recipient").is_some())
-                        {
-                            continue;
-                        }
-                        let (role, content, completed) = match kind {
-                            Some("user_message") => (
-                                Some(MessageRole::User),
-                                payload
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string),
-                                false,
-                            ),
-                            Some("agent_message") => (
-                                Some(MessageRole::Assistant(AssistantOutput::Message)),
-                                payload
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string),
-                                false,
-                            ),
-                            Some("item_completed") => {
-                                let item = &payload["item"];
-                                let role = match item["type"].as_str() {
-                                    Some("UserMessage") => Some(MessageRole::User),
-                                    Some("AgentMessage") => {
-                                        Some(MessageRole::Assistant(AssistantOutput::Message))
-                                    }
-                                    _ => None,
-                                };
-                                let content =
-                                    item.get("content").and_then(Value::as_array).map(|parts| {
-                                        parts
-                                            .iter()
-                                            .filter_map(|part| {
-                                                part.get("text").and_then(Value::as_str)
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .join("\n\n")
-                                    });
-                                (role, content, true)
+                    if let Some(payload) = event.payload.as_ref() {
+                        if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+                            let total = payload
+                                .pointer("/info/total_token_usage/total_tokens")
+                                .and_then(Value::as_u64);
+                            if total.is_some() && total == last_total_tokens {
+                                continue;
                             }
-                            _ => (None, None, false),
-                        };
-                        if let (Some(role), Some(content)) =
-                            (role, content.filter(|text| !text.is_empty()))
-                        {
-                            let record = ChatMessage {
-                                timestamp: event
-                                    .timestamp
-                                    .as_deref()
-                                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                                    .map(|value| value.with_timezone(&Utc)),
-                                role,
-                                content,
-                                metadata: MessageMetadata {
-                                    model: matches!(role, MessageRole::Assistant(_))
-                                        .then(|| current_model.clone())
-                                        .flatten(),
-                                    ..Default::default()
-                                },
-                            };
-                            if completed {
-                                completed_messages.push(record);
-                            } else {
-                                legacy_messages.push(record);
+                            if let Some(usage) =
+                                extract_token_usage(payload.pointer("/info/last_token_usage"))
+                            {
+                                last_total_tokens = total;
+                                attach_turn_tokens(&mut messages, token_watermark, usage);
+                                token_watermark = messages.len();
                             }
                         }
+                    }
+                }
+                "compacted" if messages.is_empty() => {
+                    if let Some(history) = event
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("replacement_history"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in history {
+                            for mut msg in
+                                self.parse_response_item(item.clone(), event.timestamp.as_deref())?
+                            {
+                                if matches!(msg.role, MessageRole::Assistant(_)) {
+                                    msg.metadata.model = current_model.clone();
+                                }
+                                messages.push(msg);
+                            }
+                        }
+                        token_watermark = messages.len();
                     }
                 }
                 "response_item" => {
@@ -265,32 +269,19 @@ impl Provider for CodexProvider {
             }
         }
 
-        // Event messages mirror response items in modern rollouts; never export both.
-        if messages.is_empty() {
-            messages = if legacy_messages.is_empty() {
-                completed_messages
-            } else {
-                legacy_messages
-            };
-        }
         let (started_at, updated_at) = message_time_range(&messages);
-        Ok(ChatSession {
-            session_id,
-            provider: self.name().to_string(),
-            project_path: session_project_path,
-            started_at,
-            updated_at,
-            messages,
-        })
+        Ok((
+            ChatSession {
+                session_id,
+                provider: self.name().to_string(),
+                project_path: session_project_path,
+                started_at,
+                updated_at,
+                messages,
+            },
+            meta_flags,
+        ))
     }
-
-    fn has_history(&self) -> bool {
-        self.data_dirs()
-            .is_ok_and(|directories| directories.iter().any(|directory| directory.is_dir()))
-    }
-}
-
-impl CodexProvider {
     async fn discover_sessions(&self, project_path: Option<&Path>) -> Result<Vec<PathBuf>> {
         let mut candidates = Vec::new();
         for directory in self.data_dirs()? {
@@ -316,7 +307,7 @@ impl CodexProvider {
                         let Some(cwd) = cwd else {
                             continue;
                         };
-                        if !paths_equivalent(&cwd, project).await {
+                        if !path::paths_equivalent(&cwd, project).await {
                             continue;
                         }
                     }
@@ -336,6 +327,7 @@ impl CodexProvider {
         Ok(candidates.into_iter().map(|(p, _)| p).collect())
     }
 
+    #[cfg(test)]
     async fn probe_project_path(
         &self,
         file_path: &Path,
@@ -343,7 +335,7 @@ impl CodexProvider {
     ) -> Result<bool> {
         let (cwd, _) = self.probe_session_meta(file_path).await?;
         match cwd {
-            Some(cwd) => Ok(paths_equivalent(&cwd, target_project_path).await),
+            Some(cwd) => Ok(path::paths_equivalent(&cwd, target_project_path).await),
             None => Ok(false),
         }
     }
@@ -352,40 +344,44 @@ impl CodexProvider {
         &self,
         file_path: &Path,
     ) -> Result<(Option<PathBuf>, SessionMetaFlags)> {
-        let file = fs::File::open(file_path).await?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
-
-        // Scan first 50 lines (session_meta is usually first)
-        let mut checked_lines = 0;
-        let mut cwd: Option<PathBuf> = None;
+        let mut meta_cwd: Option<PathBuf> = None;
+        let mut turn_cwd: Option<PathBuf> = None;
         let mut flags = SessionMetaFlags::default();
         let mut saw_meta = false;
 
-        while let Some(line) = lines.next_line().await? {
-            if checked_lines >= 50 {
-                break;
-            }
-            checked_lines += 1;
-
-            if let Ok(event) = serde_json::from_str::<CodexEvent>(&line) {
-                if let Some(payload) = event.payload.as_ref() {
-                    if event.event_type == "session_meta" && !saw_meta {
+        probe_jsonl(file_path, 50, |line| {
+            if let Ok(event) = serde_json::from_str::<CodexEvent>(line) {
+                match event.event_type.as_str() {
+                    "session_meta" if !saw_meta => {
                         saw_meta = true;
-                        flags = classify_session_meta(payload);
-                    }
-                    if cwd.is_none() {
-                        if let Some(cwd_str) = payload.get("cwd").and_then(Value::as_str) {
-                            cwd = Some(PathBuf::from(cwd_str));
+                        if let Some(payload) = event.payload.as_ref() {
+                            flags = classify_session_meta(payload);
+                            meta_cwd = payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from);
                         }
                     }
-                    if saw_meta && cwd.is_some() {
-                        break;
+                    "turn_context" if turn_cwd.is_none() => {
+                        if let Some(payload) = event.payload.as_ref() {
+                            turn_cwd = payload
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(PathBuf::from);
+                        }
                     }
+                    _ => {}
+                }
+                if saw_meta && meta_cwd.is_some() {
+                    return ControlFlow::Break(());
                 }
             }
-        }
-        Ok((cwd, flags))
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok((meta_cwd.or(turn_cwd), flags))
     }
 
     fn parse_response_item(
@@ -393,9 +389,7 @@ impl CodexProvider {
         payload: Value,
         timestamp: Option<&str>,
     ) -> Result<Vec<ChatMessage>> {
-        let timestamp = timestamp
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc));
+        let timestamp = timestamp.and_then(parse_rfc3339);
         if is_tool_payload(&payload) {
             return Ok(vec![ChatMessage::tool(timestamp, payload)]);
         }
@@ -420,36 +414,111 @@ impl CodexProvider {
         let role = match payload.get("role").and_then(Value::as_str) {
             Some("user") => MessageRole::User,
             Some("assistant") => MessageRole::Assistant(AssistantOutput::Message),
-            Some("developer") => MessageRole::System,
+            // Drop `developer` / `system` instructions: Codex injects prompt scaffolding
+            // and `<command_sessions>` polling blocks that users never see in the app.
             _ => return Ok(Vec::new()),
         };
 
-        // Content holds text and media WayLog drops, so one request is one message.
+        // Strip harness scaffolding per item before joining text blocks so an inline
+        // `<in-app-browser-context>` prefix on any block never merges into surrounding prose.
         let items = payload
             .get("content")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|item| item.get("text").or_else(|| item.get("refusal")).is_some())
-            .cloned()
-            .collect();
-        Ok(join_consecutive_text(items, &["input_text", "output_text"])
-            .into_iter()
             .filter_map(|item| {
+                let mut item = item.clone();
+                if role == MessageRole::User {
+                    let updated = {
+                        let raw = item.get("text").and_then(Value::as_str)?;
+                        let stripped = strip_codex_harness_user_prefix(raw);
+                        if stripped.is_empty() || is_codex_harness_user_block(stripped) {
+                            return None;
+                        }
+                        (stripped.len() != raw.len()).then(|| stripped.to_string())
+                    };
+                    if let Some(text) = updated {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("text".into(), Value::String(text));
+                        }
+                    }
+                    return Some(item);
+                }
                 item.get("text")
                     .or_else(|| item.get("refusal"))
-                    .and_then(Value::as_str)
-                    .filter(|content| !content.is_empty())
-                    .map(str::to_string)
+                    .is_some()
+                    .then_some(item)
             })
-            .map(|content| ChatMessage {
-                timestamp,
-                role,
-                content,
-                metadata: MessageMetadata::default(),
-            })
-            .collect())
+            .collect();
+        Ok(
+            join_consecutive_text(items, &["input_text", "output_text", "text"])
+                .into_iter()
+                .filter_map(|item| {
+                    item.get("text")
+                        .or_else(|| item.get("refusal"))
+                        .and_then(Value::as_str)
+                        .filter(|content| !content.is_empty())
+                        .map(str::to_string)
+                })
+                .map(|content| ChatMessage {
+                    timestamp,
+                    role,
+                    content,
+                    metadata: MessageMetadata::default(),
+                })
+                .collect(),
+        )
     }
+}
+
+/// Strip inline Codex ambient browser context prefix when attached to a user prompt.
+fn strip_codex_harness_user_prefix(text: &str) -> &str {
+    let mut current = text;
+    loop {
+        let trimmed = current.trim_start();
+        if trimmed.starts_with("<in-app-browser-context") {
+            if let Some(end) = trimmed.find("</in-app-browser-context>") {
+                current = trimmed[end + "</in-app-browser-context>".len()..]
+                    .trim_start_matches(['\r', '\n']);
+                continue;
+            }
+        }
+        break;
+    }
+    current
+}
+
+/// Detect Codex CLI/App harness scaffolding injected as `role: "user"` items that
+/// are not human-authored prompts in the UI.
+fn is_codex_harness_user_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("# AGENTS.md instructions") && trimmed.ends_with("</INSTRUCTIONS>") {
+        return true;
+    }
+    const WRAPPED_TAGS: &[(&str, &str)] = &[
+        ("<environment_context>", "</environment_context>"),
+        ("<permissions instructions>", "</permissions instructions>"),
+        ("<collaboration_mode>", "</collaboration_mode>"),
+        (
+            "<side_conversation_boundary>",
+            "</side_conversation_boundary>",
+        ),
+        (
+            "<external_codex_apps_open_page>",
+            "</external_codex_apps_open_page>",
+        ),
+        ("<skill>", "</skill>"),
+    ];
+    if WRAPPED_TAGS
+        .iter()
+        .any(|(open, close)| trimmed.starts_with(open) && trimmed.ends_with(close))
+    {
+        return true;
+    }
+    trimmed.starts_with("<in-app-browser-context") && trimmed.ends_with("</in-app-browser-context>")
 }
 
 // Codex JSONL event structures
@@ -509,6 +578,44 @@ fn classify_session_meta(payload: &Value) -> SessionMetaFlags {
     }
 }
 
+fn extract_token_usage(value: Option<&Value>) -> Option<TokenUsage> {
+    let usage = value?.as_object()?;
+    TokenUsage::non_zero(
+        usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        usage
+            .get("cached_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    )
+}
+
+fn attach_turn_tokens(messages: &mut [ChatMessage], watermark: usize, usage: TokenUsage) {
+    let start = watermark.min(messages.len());
+    let slice = &mut messages[start..];
+    if let Some(target) = slice.iter_mut().find(|msg| {
+        matches!(
+            msg.role,
+            MessageRole::Assistant(AssistantOutput::Message | AssistantOutput::Reasoning)
+        ) && msg.metadata.tokens.is_none()
+    }) {
+        target.metadata.tokens = Some(usage);
+        return;
+    }
+    if let Some(target) = slice
+        .iter_mut()
+        .find(|msg| matches!(msg.role, MessageRole::Assistant(_)) && msg.metadata.tokens.is_none())
+    {
+        target.metadata.tokens = Some(usage);
+    }
+}
+
 fn rollout_session_id(file_path: &Path, meta_id: &str) -> String {
     if let Some(stem) = file_path.file_stem().and_then(|stem| stem.to_str()) {
         if let Some((prefix, suffix)) = stem.split_once(&format!("{meta_id}_")) {
@@ -518,17 +625,6 @@ fn rollout_session_id(file_path: &Path, meta_id: &str) -> String {
         }
     }
     meta_id.to_string()
-}
-
-async fn paths_equivalent(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-
-    match (fs::canonicalize(left).await, fs::canonicalize(right).await) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -546,16 +642,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_only_histories_export_without_duplicating_modern_mirrors() {
+    async fn parses_response_items_with_token_counts_and_preserves_session_meta_cwd() {
         let dir = TempDir::new().unwrap();
-        let file = dir.path().join("events.jsonl");
+        let file = dir.path().join("modern.jsonl");
         let lines = [
-            serde_json::json!({"type":"session_meta","payload":{"id":"own"}}),
-            serde_json::json!({"type":"turn_context","payload":{"model":"native-model"}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"request  "}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"child traffic","author":"child","recipient":"parent"}}),
-            serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"text":"answer"}]}}}),
+            serde_json::json!({"type":"session_meta","payload":{"session_id":"own","cwd":"/original/project"}}),
+            serde_json::json!({"type":"turn_context","payload":{"model":"native-model","cwd":""}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"request  "}]}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"thinking"}]}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":20},"total_token_usage":{"total_tokens":120}}}}),
+            // Duplicate total_token_usage snapshot must not attach twice.
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":20},"total_token_usage":{"total_tokens":120}}}}),
         ];
         let content = lines
             .iter()
@@ -564,28 +662,16 @@ mod tests {
             .join("\n");
         fs::write(&file, &content).await.unwrap();
         let session = CodexProvider::new().parse_session(&file).await.unwrap();
-        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.session_id, "own");
+        assert_eq!(session.project_path, PathBuf::from("/original/project"));
+        assert_eq!(session.messages.len(), 3);
         assert_eq!(session.messages[0].content, "request  ");
+        let tokens = session.messages[1].metadata.tokens.as_ref().unwrap();
+        assert_eq!((tokens.input, tokens.output, tokens.cached), (100, 20, 40));
+        assert!(session.messages[2].metadata.tokens.is_none());
         assert_eq!(
-            session.messages[1].metadata.model.as_deref(),
+            session.messages[2].metadata.model.as_deref(),
             Some("native-model")
-        );
-        let modern = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"response stream"}]}});
-        fs::write(&file, format!("{content}\n{modern}"))
-            .await
-            .unwrap();
-        let session = CodexProvider::new().parse_session(&file).await.unwrap();
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].content, "response stream");
-        fs::write(&file, serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"text":"only completed items"}]}}}).to_string()).await.unwrap();
-        assert_eq!(
-            CodexProvider::new()
-                .parse_session(&file)
-                .await
-                .unwrap()
-                .messages[0]
-                .content,
-            "only completed items"
         );
     }
 
@@ -987,7 +1073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_injected_user_text_in_one_message_per_request() {
+    async fn joins_user_text_blocks_while_dropping_harness_scaffolding() {
         let temp_dir = TempDir::new().unwrap();
         let file_path = temp_dir.path().join("session.jsonl");
         let event = serde_json::json!({
@@ -998,7 +1084,8 @@ mod tests {
                 "id": "message-1",
                 "role": "user",
                 "content": [
-                    {"type": "input_text", "text": "<environment_context>keep me</environment_context>"},
+                    {"type": "input_text", "text": "<environment_context><cwd>/tmp</cwd></environment_context>"},
+                    {"type": "input_text", "text": "first block"},
                     {"type": "input_text", "text": "second block"}
                 ]
             }
@@ -1019,10 +1106,7 @@ mod tests {
             .messages
             .iter()
             .all(|message| message.timestamp.is_none()));
-        assert_eq!(
-            session.messages[0].content,
-            "<environment_context>keep me</environment_context>\n\nsecond block"
-        );
+        assert_eq!(session.messages[0].content, "first block\n\nsecond block");
     }
 
     #[tokio::test]
@@ -1118,7 +1202,17 @@ mod tests {
                 "type": "message",
                 "id": "message-2",
                 "role": "developer",
-                "content": [{"type": "input_text", "text": "<permissions instructions>"}]
+                "content": [{"type": "input_text", "text": "<command_sessions>none</command_sessions>"}]
+            }),
+            serde_json::json!({
+                "type": "message",
+                "id": "message-3",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>"},
+                    {"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"},
+                    {"type": "input_text", "text": "<in-app-browser-context source=\"ambient-ui-state\">ctx</in-app-browser-context>\n\nFix the bug in parser"}
+                ]
             }),
         ];
         let lines = payloads
@@ -1153,7 +1247,7 @@ mod tests {
                     "**Planning the search**\n\nChecking the submodule"
                 ),
                 (MessageRole::Assistant(AssistantOutput::Message), "Found it"),
-                (MessageRole::System, "<permissions instructions>"),
+                (MessageRole::User, "Fix the bug in parser"),
             ]
         );
     }
@@ -1291,5 +1385,181 @@ mod tests {
             both_on.select_source_paths(all_inputs).await.unwrap().len(),
             5
         );
+    }
+
+    #[tokio::test]
+    async fn excludes_developer_tool_declarations_and_populates_structured_tool_fields() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("tools.jsonl");
+        let lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "timestamp": "2026-12-20T00:00:00Z",
+                "payload": {"id": "codex-tools", "cwd": dir.path().to_string_lossy()}
+            }),
+            serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.4"}}),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:00Z",
+                "payload": {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": [{"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]}]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:01Z",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "run checks"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:02Z",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "status": "completed",
+                    "call_id": "call_exec",
+                    "name": "exec",
+                    "input": "text('ok');"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:03Z",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "id": "ctco_1",
+                    "call_id": "call_exec",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                        {"type": "input_text", "text": "ok"}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:04Z",
+                "payload": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "status": "completed",
+                    "call_id": "call_wait",
+                    "name": "wait",
+                    "arguments": "{\"yield_time_ms\":1000}"
+                }
+            }),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-20T00:00:05Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "id": "fco_1",
+                    "call_id": "call_wait",
+                    "output": "done"
+                }
+            }),
+        ];
+        fs::write(
+            &file,
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = CodexProvider::new().parse_session(&file).await.unwrap();
+        let exported: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&session, true).unwrap())
+                .unwrap();
+
+        let turns = exported["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["role"], "user");
+        let parts = turns[1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+
+        assert_eq!(parts[0]["kind"], "tool");
+        assert_eq!(parts[0]["tool_name"], "exec");
+        assert_eq!(parts[0]["arguments"], "text('ok');");
+        assert_eq!(parts[0]["result"], "Script completed\nOutput:\nok");
+        assert_eq!(parts[0]["is_error"], Value::Null);
+        assert_eq!(parts[0]["tool_call_id"], "call_exec");
+        assert_eq!(parts[0]["model"], "gpt-5.4");
+
+        assert_eq!(parts[1]["kind"], "tool");
+        assert_eq!(parts[1]["tool_name"], "wait");
+        assert_eq!(
+            parts[1]["arguments"],
+            serde_json::json!({"yield_time_ms": 1000})
+        );
+        assert_eq!(parts[1]["result"], "done");
+        assert_eq!(parts[1]["is_error"], Value::Null);
+        assert_eq!(parts[1]["tool_call_id"], "call_wait");
+    }
+
+    #[tokio::test]
+    async fn token_watermark_advances_per_turn_and_filtered_subagent_returns_zero_sessions() {
+        let dir = TempDir::new().unwrap();
+
+        // Turn 1 has no token_count; turn 2's token_count must attach to turn 2, not turn 1.
+        let file = dir.path().join("turn-tokens.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session_meta", "payload": {"id": "s-tok", "cwd": dir.path()}}),
+            serde_json::json!({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q1"}]}}),
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a1"}]}}),
+            serde_json::json!({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q2"}]}}),
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a2"}]}}),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": 50}, "last_token_usage": {"input_tokens": 30, "output_tokens": 20, "cached_input_tokens": 5}}}}),
+        ];
+        fs::write(
+            &file,
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = CodexProvider::new().parse_session(&file).await.unwrap();
+        assert_eq!(session.messages.len(), 4);
+        assert!(session.messages[1].metadata.tokens.is_none());
+        assert_eq!(
+            session.messages[3].metadata.tokens,
+            Some(TokenUsage {
+                input: 30,
+                output: 20,
+                cached: 5,
+            })
+        );
+
+        let subagent = dir.path().join("sub.jsonl");
+        fs::write(
+            &subagent,
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": "sub-1", "cwd": dir.path(), "source": {"subagent": "review"}}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(CodexProvider::new()
+            .parse_sessions(&subagent, None)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }
