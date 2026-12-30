@@ -9,7 +9,7 @@ A product’s native conversation source, with its own identity and history scop
 _Avoid_: agent executable
 
 **Surface**:
-A product variant with its own history, such as Antigravity CLI, IDE or 2.0.
+A product variant with its own history, such as Antigravity CLI and 2.0 App, or Cursor IDE and CLI.
 _Avoid_: version when the histories coexist
 
 **History artifact**:

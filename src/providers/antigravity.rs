@@ -10,25 +10,16 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct AntigravityProvider {
     data_dirs: Option<Vec<PathBuf>>,
-    name: &'static str,
-    directory: &'static str,
     include_subagents: bool,
 }
 
 impl AntigravityProvider {
     pub fn new() -> Self {
-        Self::for_surface("antigravity", "antigravity-cli")
-    }
-
-    pub fn for_surface(name: &'static str, directory: &'static str) -> Self {
         Self {
             data_dirs: None,
-            name,
-            directory,
             include_subagents: false,
         }
     }
@@ -47,8 +38,6 @@ impl AntigravityProvider {
     fn with_data_dirs(data_dirs: Vec<PathBuf>) -> Self {
         Self {
             data_dirs: Some(data_dirs),
-            name: "antigravity",
-            directory: "antigravity-cli",
             include_subagents: false,
         }
     }
@@ -57,13 +46,12 @@ impl AntigravityProvider {
         if let Some(data_dirs) = &self.data_dirs {
             return Ok(data_dirs.clone());
         }
-        let mut dirs = vec![path::home_dir()?.join(".gemini").join(self.directory)];
-        if self.name == "antigravity" {
-            if let Ok(app_data) = path::app_data_dir() {
-                dirs.extend(orca_agy_session_dirs(
-                    &app_data.join("orca").join("agy-sessions"),
-                ));
-            }
+        let gemini = path::home_dir()?.join(".gemini");
+        let mut dirs = vec![gemini.join("antigravity-cli"), gemini.join("antigravity")];
+        if let Ok(app_data) = path::app_data_dir() {
+            dirs.extend(orca_agy_session_dirs(
+                &app_data.join("orca").join("agy-sessions"),
+            ));
         }
         Ok(dirs)
     }
@@ -72,7 +60,7 @@ impl AntigravityProvider {
 #[async_trait]
 impl Provider for AntigravityProvider {
     fn name(&self) -> &str {
-        self.name
+        "antigravity"
     }
 
     fn is_project_scoped(&self) -> bool {
@@ -204,13 +192,8 @@ impl Provider for AntigravityProvider {
                 file_path.display()
             ))
         })?;
-        let project_path = Self::project_path_for_conversation(data_dir, session_id)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, session_id, "Could not read optional project metadata");
-                None
-            })
-            .unwrap_or_default();
+        let project_path =
+            Self::project_path_for_conversation(data_dir, session_id).unwrap_or_default();
         let mut records = JsonlReader::open(file_path).await?;
 
         let mut messages = Vec::new();
@@ -241,34 +224,61 @@ impl Provider for AntigravityProvider {
             .map(PathBuf::as_path)
             .collect();
         let mut subagent_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
-        Ok(paths
-            .iter()
-            .filter(|path| {
-                let is_preferred = path
+        let mut by_session_id: HashMap<String, (PathBuf, Option<std::time::SystemTime>)> =
+            HashMap::new();
+        let mut detached = Vec::new();
+
+        for path in &paths {
+            let is_preferred = path
+                .file_name()
+                .is_some_and(|name| name == "transcript_full.jsonl")
+                || (path
                     .file_name()
-                    .is_some_and(|name| name == "transcript_full.jsonl")
-                    || (path
-                        .file_name()
-                        .is_some_and(|name| name == "transcript.jsonl")
-                        && !full_transcripts
-                            .contains(path.with_file_name("transcript_full.jsonl").as_path()));
-                if !is_preferred {
-                    return false;
+                    .is_some_and(|name| name == "transcript.jsonl")
+                    && !full_transcripts
+                        .contains(path.with_file_name("transcript_full.jsonl").as_path()));
+            if !is_preferred {
+                continue;
+            }
+            let Some((session_id, data_dir)) = transcript_location(path) else {
+                detached.push(path.clone());
+                continue;
+            };
+            if !self.include_subagents {
+                let subagents = subagent_cache
+                    .entry(data_dir.to_path_buf())
+                    .or_insert_with(|| Self::subagent_conversation_ids(data_dir));
+                if subagents.contains(session_id) {
+                    continue;
                 }
-                if !self.include_subagents {
-                    if let Some((session_id, data_dir)) = transcript_location(path) {
-                        let subagents = subagent_cache
-                            .entry(data_dir.to_path_buf())
-                            .or_insert_with(|| Self::subagent_conversation_ids(data_dir));
-                        if subagents.contains(session_id) {
-                            return false;
-                        }
+            }
+            let modified = fs::metadata(path)
+                .await
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            let replace = match by_session_id.get(session_id) {
+                None => true,
+                Some((existing_path, existing_mtime)) => match (modified, *existing_mtime) {
+                    (Some(new_t), Some(old_t)) => {
+                        new_t > old_t || (new_t == old_t && path < existing_path)
                     }
-                }
-                true
-            })
-            .cloned()
-            .collect())
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => path < existing_path,
+                },
+            };
+            if replace {
+                by_session_id.insert(session_id.to_string(), (path.clone(), modified));
+            }
+        }
+
+        let mut selected: Vec<PathBuf> = by_session_id
+            .into_values()
+            .map(|(path, _)| path)
+            .chain(detached)
+            .collect();
+        selected.sort();
+        Ok(selected)
     }
 
     fn has_history(&self) -> bool {
@@ -343,67 +353,7 @@ impl AntigravityProvider {
         Ok(subagents)
     }
 
-    async fn project_path_for_conversation(
-        data_dir: &Path,
-        conversation_id: &str,
-    ) -> Result<Option<PathBuf>> {
-        let history_path = data_dir.join("history.jsonl");
-        if history_path.exists() {
-            let file = fs::File::open(&history_path).await?;
-            let reader = BufReader::new(file);
-            let mut lines = reader.lines();
-
-            while let Some(line) = lines.next_line().await? {
-                if line.trim().is_empty() {
-                    continue;
-                }
-
-                let Ok(entry) = serde_json::from_str::<HistoryEntry>(&line) else {
-                    continue;
-                };
-
-                if entry.conversation_id.as_deref() == Some(conversation_id)
-                    && !entry.workspace.trim().is_empty()
-                {
-                    return Ok(Some(PathBuf::from(entry.workspace)));
-                }
-            }
-        }
-        let cache_path = data_dir.join("cache/last_conversations.json");
-        if cache_path.is_file() {
-            match fs::read(&cache_path)
-                .await
-                .map_err(WaylogError::from)
-                .and_then(|bytes| {
-                    serde_json::from_slice::<HashMap<String, String>>(&bytes)
-                        .map_err(WaylogError::from)
-                }) {
-                Ok(mapping) => {
-                    if let Some((workspace, _)) = mapping.into_iter().find(|(workspace, id)| {
-                        id == conversation_id && !workspace.trim().is_empty()
-                    }) {
-                        return Ok(Some(PathBuf::from(workspace)));
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        path = %cache_path.display(),
-                        conversation_id,
-                        "Could not read Antigravity last_conversations cache"
-                    );
-                }
-            }
-        }
-
-        if let Some(workspace) = Self::workspace_path_from_db(data_dir, conversation_id) {
-            return Ok(Some(workspace));
-        }
-
-        Ok(None)
-    }
-
-    fn workspace_path_from_db(data_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+    fn project_path_for_conversation(data_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
         let db_path = data_dir.join("conversation_summaries.db");
         if !db_path.is_file() {
             return None;
@@ -440,22 +390,6 @@ impl AntigravityProvider {
                     .optional()?
                     .flatten();
                 if let Some(path) = raw_uris.as_deref().and_then(parse_workspace_uris) {
-                    return Ok(Some(path));
-                }
-            }
-            if columns.contains("conversation_id") && columns.contains("raw_summary") {
-                let raw_summary: Option<Vec<u8>> = connection
-                    .query_row(
-                        "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
-                        [conversation_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten();
-                if let Some(path) = raw_summary
-                    .as_deref()
-                    .and_then(workspace_path_from_raw_summary_proto)
-                {
                     return Ok(Some(path));
                 }
             }
@@ -650,24 +584,6 @@ fn user_request_text(content: String) -> String {
 }
 
 #[derive(Debug, Deserialize)]
-struct HistoryEntry {
-    workspace: String,
-    #[serde(rename = "conversationId")]
-    conversation_id: Option<String>,
-}
-
-/// Extract the preferred workspace URI from `CascadeTrajectorySummary` protobuf field 9
-/// (repeated workspace message whose field 1 holds the URI string).
-fn workspace_path_from_raw_summary_proto(buf: &[u8]) -> Option<PathBuf> {
-    let paths = protobuf_bytes_fields(buf, 9)?
-        .into_iter()
-        .flat_map(|nested| protobuf_bytes_fields(nested, 1).unwrap_or_default())
-        .filter_map(|uri_bytes| std::str::from_utf8(uri_bytes).ok())
-        .filter_map(workspace_uri_to_path);
-    select_preferred_workspace(paths)
-}
-
-#[derive(Debug, Deserialize)]
 struct AntigravityEvent {
     #[serde(rename = "type", default)]
     event_type: String,
@@ -849,43 +765,53 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn all_surfaces_discover_unmapped_brain_histories_and_choose_full_transcript() {
-        for (name, surface) in [
-            ("antigravity", "antigravity-cli"),
-            ("antigravity-2", "antigravity"),
-            ("antigravity-ide", "antigravity-ide"),
-        ] {
-            let dir = TempDir::new().unwrap();
-            let logs = dir.path().join("brain/session/.system_generated/logs");
-            fs::create_dir_all(&logs).await.unwrap();
-            fs::write(logs.join("transcript.jsonl"), "").await.unwrap();
-            let full = logs.join("transcript_full.jsonl");
-            fs::write(&full, "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"request  \"}\n").await.unwrap();
-            let provider = AntigravityProvider {
-                data_dirs: Some(vec![dir.path().to_path_buf()]),
-                name,
-                directory: surface,
-                include_subagents: false,
-            };
-            assert!(!provider.is_project_scoped());
-            assert_eq!(
-                provider
-                    .get_all_sessions(Path::new("/unmapped-project"))
-                    .await
-                    .unwrap(),
-                vec![full.clone()]
-            );
-            let session = provider.parse_session(&full).await.unwrap();
-            assert_eq!(session.messages[0].content, "request  ");
-            assert!(session.project_path.as_os_str().is_empty());
-            assert_eq!(
-                provider
-                    .select_source_paths(vec![logs.join("transcript.jsonl"), full.clone()])
-                    .await
-                    .unwrap(),
-                vec![full]
-            );
-        }
+    async fn discovers_unmapped_brain_histories_and_prefers_full_transcript() {
+        let dir = TempDir::new().unwrap();
+        let full_logs = dir.path().join("brain/session-full/.system_generated/logs");
+        let fallback_logs = dir
+            .path()
+            .join("brain/session-fallback/.system_generated/logs");
+        fs::create_dir_all(&full_logs).await.unwrap();
+        fs::create_dir_all(&fallback_logs).await.unwrap();
+        fs::write(full_logs.join("transcript.jsonl"), "")
+            .await
+            .unwrap();
+        let full = full_logs.join("transcript_full.jsonl");
+        fs::write(
+            &full,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"request  \"}\n",
+        )
+        .await
+        .unwrap();
+        let fallback = fallback_logs.join("transcript.jsonl");
+        fs::write(
+            &fallback,
+            "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"fallback\"}\n",
+        )
+        .await
+        .unwrap();
+
+        let provider = AntigravityProvider::with_data_dir(dir.path().to_path_buf());
+        assert!(!provider.is_project_scoped());
+        let discovered = provider
+            .get_all_sessions(Path::new("/unmapped-project"))
+            .await
+            .unwrap();
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered.contains(&full));
+        assert!(discovered.contains(&fallback));
+
+        let session = provider.parse_session(&full).await.unwrap();
+        assert_eq!(session.provider, "antigravity");
+        assert_eq!(session.messages[0].content, "request  ");
+        assert!(session.project_path.as_os_str().is_empty());
+        assert_eq!(
+            provider
+                .select_source_paths(vec![full_logs.join("transcript.jsonl"), full.clone()])
+                .await
+                .unwrap(),
+            vec![full]
+        );
     }
 
     #[test]
@@ -905,33 +831,28 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let local = temp.path().join("local");
         fs::create_dir_all(&local).await.unwrap();
-        fs::write(
-            local.join("history.jsonl"),
-            r#"{"workspace":"/wrong-local-project","conversationId":"one"}"#,
-        )
-        .await
-        .unwrap();
+        let local_db = Connection::open(local.join("conversation_summaries.db")).unwrap();
+        local_db
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);
+                 INSERT INTO conversation_summaries VALUES ('one', '[\"file:///wrong-local-project\"]');",
+            )
+            .unwrap();
+        drop(local_db);
+
         let provider = AntigravityProvider::with_data_dir(local);
         for root in ["original", "relocated"] {
             let surface = temp.path().join(root);
-            fs::create_dir_all(surface.join("cache")).await.unwrap();
-            fs::write(
-                surface.join("history.jsonl"),
-                r#"{"workspace":"/recorded-project","conversationId":"one"}"#,
+            fs::create_dir_all(&surface).await.unwrap();
+            let db = Connection::open(surface.join("conversation_summaries.db")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);
+                 INSERT INTO conversation_summaries VALUES ('one', '[\"file:///recorded-project\"]');",
             )
-            .await
             .unwrap();
-            fs::write(
-                surface.join("cache/last_conversations.json"),
-                r#"{"/cached-project":"two"}"#,
-            )
-            .await
-            .unwrap();
-            for (id, project) in [
-                ("one", "/recorded-project"),
-                ("two", "/cached-project"),
-                ("unmapped", ""),
-            ] {
+            drop(db);
+
+            for (id, project) in [("one", "/recorded-project"), ("unmapped", "")] {
                 let logs = surface
                     .join("brain")
                     .join(id)
@@ -948,10 +869,7 @@ mod tests {
                 assert_eq!(session.session_id, id);
                 assert_eq!(session.project_path, Path::new(project));
             }
-            fs::remove_file(surface.join("history.jsonl"))
-                .await
-                .unwrap();
-            fs::remove_file(surface.join("cache/last_conversations.json"))
+            fs::remove_file(surface.join("conversation_summaries.db"))
                 .await
                 .unwrap();
             let session = provider
@@ -1036,80 +954,6 @@ mod tests {
         .unwrap()
         .into_chat_messages();
         assert!(system.is_empty());
-    }
-
-    #[tokio::test]
-    async fn finds_transcripts_for_project_from_history_and_cache() {
-        let temp_dir = TempDir::new().unwrap();
-        let data_dir = temp_dir.path();
-        let project_path = Path::new("/home/cody/project");
-        let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
-
-        tokio::fs::create_dir_all(data_dir.join("cache"))
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(
-            data_dir
-                .join("brain")
-                .join("from-history")
-                .join(".system_generated")
-                .join("logs"),
-        )
-        .await
-        .unwrap();
-        tokio::fs::create_dir_all(
-            data_dir
-                .join("brain")
-                .join("from-cache")
-                .join(".system_generated")
-                .join("logs"),
-        )
-        .await
-        .unwrap();
-
-        tokio::fs::write(
-            data_dir.join("history.jsonl"),
-            r#"{"workspace":"/home/cody/project","conversationId":"from-history","timestamp":1,"display":"x"}"#,
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            data_dir.join("cache").join("last_conversations.json"),
-            r#"{"/home/cody/project":"from-cache"}"#,
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            data_dir
-                .join("brain")
-                .join("from-history")
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl"),
-            "",
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            data_dir
-                .join("brain")
-                .join("from-cache")
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript_full.jsonl"),
-            "",
-        )
-        .await
-        .unwrap();
-
-        let sessions = provider.get_all_sessions(project_path).await.unwrap();
-        assert_eq!(sessions.len(), 2);
-        assert!(sessions
-            .iter()
-            .any(|path| path.ends_with("transcript.jsonl")));
-        assert!(sessions
-            .iter()
-            .any(|path| path.ends_with("transcript_full.jsonl")));
     }
 
     #[tokio::test]
@@ -1352,7 +1196,7 @@ mod tests {
         };
 
         let primary_only = write_transcript(&primary, "primary-1", "from primary", 1_700_000_010);
-        let _dup_older = write_transcript(&primary, "shared-id", "older copy", 1_700_000_020);
+        let dup_older = write_transcript(&primary, "shared-id", "older copy", 1_700_000_020);
         let orca_top = write_transcript(&pool_a, "orca-top", "from orca a", 1_700_000_030);
         let orca_sub = write_transcript(&pool_a, "orca-sub", "subagent work", 1_700_000_035);
         let orca_scratch = write_transcript(&pool_b, "orca-scratch", "scratch chat", 1_700_000_040);
@@ -1476,6 +1320,24 @@ mod tests {
             PathBuf::from("/Users/cody/orca/workspaces/weever")
         );
 
+        // select_source_paths deduplicates duplicate session_ids by newest mtime while
+        // preserving detached transcripts so parse_session still rejects them.
+        let detached = temp_dir.path().join("detached/transcript_full.jsonl");
+        std::fs::create_dir_all(detached.parent().unwrap()).unwrap();
+        std::fs::write(&detached, "").unwrap();
+        let selected = provider
+            .select_source_paths(vec![
+                dup_newer.clone(),
+                dup_older.clone(),
+                orca_sub.clone(),
+                detached.clone(),
+            ])
+            .await
+            .unwrap();
+        let mut expected_selected = vec![dup_newer.clone(), detached];
+        expected_selected.sort();
+        assert_eq!(selected, expected_selected);
+
         // has_history() stays true when primary dir is missing but an Orca pool dir exists.
         let orca_only = AntigravityProvider::with_data_dirs(vec![
             temp_dir.path().join("missing-primary"),
@@ -1485,72 +1347,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_workspace_from_raw_summary_proto_and_conversations_fts_and_finds_session_directly(
+    async fn resolves_workspace_from_conversations_fts_and_preserves_model_tokens_and_finds_session(
     ) {
         let temp_dir = TempDir::new().unwrap();
         let data_dir = temp_dir.path();
-        let make_transcript = |id: &str| {
-            let logs = data_dir
-                .join("brain")
-                .join(id)
-                .join(".system_generated/logs");
-            std::fs::create_dir_all(&logs).unwrap();
-            let path = logs.join("transcript_full.jsonl");
-            std::fs::write(
-                &path,
-                concat!(
-                    r#"{"type":"METADATA_ONLY"}"#,
-                    "\n",
-                    r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi"}"#,
-                    "\n",
-                    r#"{"type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-xhigh","input_tokens":1200,"output_tokens":340,"cache_read_tokens":500,"content":"hello","thinking":"   ","tool_calls":[{"id":"c1","name":"read_file","arguments":{}}]}"#,
-                    "\n"
-                ),
-            )
-            .unwrap();
-            path
-        };
-
-        let proto_tx = make_transcript("from-proto");
-        let fts_tx = make_transcript("from-fts");
-
-        // Build CascadeTrajectorySummary field 9 -> repeated workspace messages:
-        // prepend an Orca chat-scratch URI before the real workspace to verify preference.
-        let mut raw_summary = Vec::new();
-        for uri_bytes in [
-            &b"file:///Users/cody/Library/Application%20Support/orca/chat-scratch/pool1"[..],
-            &b"file:///Users/cody/proto-repo"[..],
-        ] {
-            let mut ws_msg = vec![(1 << 3) | 2, uri_bytes.len() as u8];
-            ws_msg.extend_from_slice(uri_bytes);
-            raw_summary.push((9 << 3) | 2);
-            raw_summary.push(ws_msg.len() as u8);
-            raw_summary.extend_from_slice(&ws_msg);
-        }
+        let logs = data_dir.join("brain/from-fts/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let fts_tx = logs.join("transcript_full.jsonl");
+        std::fs::write(
+            &fts_tx,
+            concat!(
+                r#"{"type":"METADATA_ONLY"}"#,
+                "\n",
+                r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hi"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","source":"MODEL","model":"gemini-4-neon-xhigh","input_tokens":1200,"output_tokens":340,"cache_read_tokens":500,"content":"hello","thinking":"   ","tool_calls":[{"id":"c1","name":"read_file","arguments":{}}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
 
         let db_path = data_dir.join("conversation_summaries.db");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE conversation_summaries (
                 conversation_id TEXT PRIMARY KEY,
-                workspace_uris TEXT,
-                raw_summary BLOB
+                workspace_uris TEXT
             );
             CREATE TABLE conversations_fts (
                 conversation_id TEXT,
                 chunk_index INTEGER,
                 workspace TEXT
-            );",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO conversation_summaries VALUES ('from-proto', '[]', ?1)",
-            [raw_summary],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO conversations_fts VALUES ('from-fts', -1, 'file:///Users/cody/fts-repo')",
-            [],
+            );
+            INSERT INTO conversations_fts VALUES ('from-fts', -1, 'file:///Users/cody/fts-repo');",
         )
         .unwrap();
         drop(conn);
@@ -1558,26 +1387,26 @@ mod tests {
         let provider = AntigravityProvider::with_data_dir(data_dir.to_path_buf());
         assert_eq!(
             provider
-                .find_session(Path::new("/unused"), "from-proto")
+                .find_session(Path::new("/unused"), "from-fts")
                 .await
                 .unwrap(),
-            Some(proto_tx.clone())
+            Some(fts_tx.clone())
         );
 
-        let proto_session = provider.parse_session(&proto_tx).await.unwrap();
+        let fts_session = provider.parse_session(&fts_tx).await.unwrap();
         assert_eq!(
-            proto_session.project_path,
-            PathBuf::from("/Users/cody/proto-repo")
+            fts_session.project_path,
+            PathBuf::from("/Users/cody/fts-repo")
         );
-        assert_eq!(proto_session.messages.len(), 3);
+        assert_eq!(fts_session.messages.len(), 3);
         // Blank thinking must not emit empty thought entries.
-        assert!(proto_session.messages[1].metadata.thoughts.is_empty());
+        assert!(fts_session.messages[1].metadata.thoughts.is_empty());
         assert_eq!(
-            proto_session.messages[1].metadata.model.as_deref(),
+            fts_session.messages[1].metadata.model.as_deref(),
             Some("gemini-4-neon-xhigh")
         );
         assert_eq!(
-            proto_session.messages[1].metadata.tokens,
+            fts_session.messages[1].metadata.tokens,
             Some(TokenUsage {
                 input: 1200,
                 output: 340,
@@ -1586,16 +1415,10 @@ mod tests {
         );
         // Tool call inherits model without duplicating step tokens.
         assert_eq!(
-            proto_session.messages[2].metadata.model.as_deref(),
+            fts_session.messages[2].metadata.model.as_deref(),
             Some("gemini-4-neon-xhigh")
         );
-        assert!(proto_session.messages[2].metadata.tokens.is_none());
-
-        let fts_session = provider.parse_session(&fts_tx).await.unwrap();
-        assert_eq!(
-            fts_session.project_path,
-            PathBuf::from("/Users/cody/fts-repo")
-        );
+        assert!(fts_session.messages[2].metadata.tokens.is_none());
     }
 
     #[tokio::test]

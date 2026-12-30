@@ -40,14 +40,6 @@ pub fn get_provider_with_options(
             antigravity::AntigravityProvider::new()
                 .with_include_subagents(options.include_subagents),
         )),
-        "antigravity-2" | "antigravity-2.0" => Ok(Arc::new(
-            antigravity::AntigravityProvider::for_surface("antigravity-2", "antigravity")
-                .with_include_subagents(options.include_subagents),
-        )),
-        "antigravity-ide" => Ok(Arc::new(
-            antigravity::AntigravityProvider::for_surface("antigravity-ide", "antigravity-ide")
-                .with_include_subagents(options.include_subagents),
-        )),
         "cursor" => Ok(Arc::new(
             cursor::CursorProvider::new().with_include_subagents(options.include_subagents),
         )),
@@ -84,8 +76,6 @@ pub fn get_provider_with_options(
 pub fn list_providers() -> Vec<&'static str> {
     vec![
         "antigravity",
-        "antigravity-2",
-        "antigravity-ide",
         "cursor",
         "cursor-cli",
         "dsh",

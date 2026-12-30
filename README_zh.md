@@ -130,7 +130,7 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 
 | 供应商 | 状态 | 描述 |
 |----------|--------|-------------|
-| **Antigravity** | 🚧 Beta | CLI（`antigravity`）、2.0（`antigravity-2`）与 IDE（`antigravity-ide`）；读取各自 brain 目录中的会话并保留模型与 token 元数据。 |
+| **Antigravity** | 🚧 Beta | `antigravity`；统一读取 Antigravity CLI、2.0 App 与 Orca 会话池中的对话，保留模型、token 与工具元数据。 |
 | **Claude Code** | 🚧 Beta | 读取 `CLAUDE_CONFIG_DIR`、`~/.claude/projects/` 或 `~/.config/claude/projects/`，按活跃分支重放并按 `message.id` 对流式用量去重。 |
 | **Gemini CLI** | 🚧 Beta | 读取 `~/.gemini/tmp/` 下的 JSON 快照与 JSONL 日志，重放编辑、补丁与 rewind。 |
 | **Codex** | 🚧 Beta | 从 `~/.codex/sessions/` 与 `archived_sessions/` 的 `response_item` 记录解析，保留轮次模型与 token 用量。 |
@@ -144,7 +144,7 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 | **QoderWork** | 🚧 Beta | 从 `~/.qoderwork/projects/` 读取应用内全部 QoderWork 任务。 |
 | **WorkBuddy** | 🚧 Beta | `workbuddy`；读取 `~/.workbuddy-ai/projects/` 下按项目隔离的 JSONL 会话，通过 `workbuddy.db` 排除已软删除任务并过滤 `<system-reminder>` 注入文本。 |
 
-`--include-subagents` 对所有标记子会话的 provider 生效（`antigravity*`、`codex`、`cursor`、`cursor-cli`、`dsh`、`gemini`、`grok`、`opencode`），默认跳过子 Agent 会话。
+`--include-subagents` 对所有标记子会话的 provider 生效（`antigravity`、`codex`、`cursor`、`cursor-cli`、`dsh`、`gemini`、`grok`、`opencode`），默认跳过子 Agent 会话。
 
 Claude 系列的源目录扫描会排除子会话记录；显式导入子会话或 sidechain 会报错，因为它们可能复用父会话身份。解析时按 `uuid`/`parentUuid`/`logicalParentUuid`（及 Qoder `active-leaf`）重放活跃分支、按 `message.id` 去重流式用量，并遵循 Anthropic `tool_result` 协议语义将省略 `is_error` 的已完成 `tool_result` 输出为 `is_error: false`（未配对的 `tool_use` 保持 `is_error: null`）。
 
@@ -158,9 +158,9 @@ Gemini 支持 JSON 快照与 JSONL 日志，同一会话同时存在时优先使
 
 JSONL 解析器按字节流读取，遇到孤立损坏行或未写完的尾行（含 EOF 截断的多字节 UTF-8）时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
-Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`（以及 Orca 管理的 `<app-data-dir>/orca/agy-sessions/<hash>/` 会话池）、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，跨目录按会话 ID 去重（保留最新 transcript），并默认跳过各自 `conversation_summaries.db` 中标记的子 Agent 会话（传入 `--include-subagents` 可纳入）；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、`cache/last_conversations.json` 或 `conversation_summaries.db` 读取（多工作区 URI 时优先选择非 `orca/chat-scratch` 的真实项目路径），项目映射缺失或不可读均不会阻止正文导出。`PLANNER_RESPONSE` 中记录的原生 `model` 与 token 用量会一并保留，开启 `--include-tool-calls` 时会将工具调用与其后续 `GENERIC` 执行结果及错误状态按序配对导出。
+Antigravity 统一从 `~/.gemini/antigravity-cli/`（`agy` CLI）、`~/.gemini/antigravity/`（Antigravity 2.0 App）以及 Orca 管理的 `<app-data-dir>/orca/agy-sessions/<hash>/` 会话池发现对话。发现按应用范围执行，跨目录按会话 ID 去重（保留最新 transcript），并默认跳过各自 `conversation_summaries.db` 中标记的子 Agent 会话（传入 `--include-subagents` 可纳入）；未记录项目路径时保持为空。项目路径从 `conversation_summaries.db` 读取（优先 `workspace_uris` 中非 `orca/chat-scratch` 的真实项目路径，并回退至 `conversations_fts`），数据库缺失或不可读均不会阻止正文导出。`PLANNER_RESPONSE` 中记录的原生 `model` 与 token 用量会一并保留，开启 `--include-tool-calls` 时会将工具调用与其后续 `GENERIC` 执行结果及错误状态按序配对导出。
 
-收集 Antigravity 历史时，需保留产品目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构。需要项目路径时，同时保留与 `brain/` 同级的 `history.jsonl` 或缓存。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
+收集 Antigravity 历史时，需保留根目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构；需要项目路径或子 Agent 过滤时，同时保留与 `brain/` 同级的 `conversation_summaries.db`。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
 
 `--source` 指定单个文件时按原样解析；指定目录时由 provider 筛选原生历史文件，忽略辅助文件并选择有效代际。一个数据库可以导出多个独立会话；`--session` 可进一步按 ID 选取其中一个，未找到会报错。数据库中的损坏会话单独报错，不妨碍有效会话导出。
 

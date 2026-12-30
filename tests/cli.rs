@@ -956,7 +956,7 @@ fn explicit_sidechain_import_cannot_overwrite_parent_export() {
 
 #[test]
 fn gemini_and_antigravity_export_source_trees_and_selected_transcripts_without_project_metadata() {
-    for provider in ["gemini", "antigravity", "antigravity-2", "antigravity-ide"] {
+    for provider in ["gemini", "antigravity"] {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         for id in ["one", "two"] {
@@ -991,8 +991,7 @@ fn gemini_and_antigravity_export_source_trees_and_selected_transcripts_without_p
             .unwrap();
         }
         if provider != "gemini" {
-            std::fs::create_dir_all(source.join("cache")).unwrap();
-            std::fs::write(source.join("cache/last_conversations.json"), "{").unwrap();
+            std::fs::write(source.join("conversation_summaries.db"), "not sqlite").unwrap();
         }
         for (selection, expected) in [(None, 2), (Some("two"), 1)] {
             let out = dir.path().join(if selection.is_some() {
@@ -2096,7 +2095,7 @@ fn include_subagents_flag_applies_to_opencode_and_gemini() {
 }
 
 #[test]
-fn antigravity_all_pull_discovers_orca_agy_sessions_without_leaking_to_antigravity_2() {
+fn antigravity_all_pull_discovers_all_active_roots_and_rejects_removed_surface_names() {
     let dir = tempfile::tempdir().unwrap();
     let fake_home = dir.path().join("home");
     let workdir = dir.path().join("workdir");
@@ -2110,19 +2109,39 @@ fn antigravity_all_pull_discovers_orca_agy_sessions_without_leaking_to_antigravi
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let app_data = fake_home.join(".config");
 
-    let pool = app_data.join("orca/agy-sessions/9d97d24b");
-    let logs = pool.join("brain/orca-cli-session/.system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(
-        logs.join("transcript_full.jsonl"),
-        concat!(
-            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-30T01:00:00Z","content":"hello from orca"}"#,
-            "\n",
-            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-30T01:00:01Z","content":"orca reply"}"#,
-            "\n"
-        ),
-    )
-    .unwrap();
+    let write_agy = |root: &Path, id: &str, text: &str| {
+        let logs = root.join("brain").join(id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-30T01:00:00Z","content":"{}"}}"#,
+                    "\n",
+                    r#"{{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-30T01:00:01Z","content":"reply-{}"}}"#,
+                    "\n"
+                ),
+                text, id
+            ),
+        )
+        .unwrap();
+    };
+
+    write_agy(
+        &fake_home.join(".gemini/antigravity-cli"),
+        "cli-session",
+        "hello from cli",
+    );
+    write_agy(
+        &fake_home.join(".gemini/antigravity"),
+        "app-session",
+        "hello from app",
+    );
+    write_agy(
+        &app_data.join("orca/agy-sessions/9d97d24b"),
+        "orca-session",
+        "hello from orca",
+    );
 
     let run_isolated = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_waylog"))
@@ -2152,35 +2171,106 @@ fn antigravity_all_pull_discovers_orca_agy_sessions_without_leaking_to_antigravi
         "{}",
         String::from_utf8_lossy(&agy.stderr)
     );
-    let agy_files: Vec<_> = std::fs::read_dir(&out_agy)
+    let docs: Vec<serde_json::Value> = std::fs::read_dir(&out_agy)
         .unwrap()
-        .map(|e| e.unwrap().path())
+        .map(|e| {
+            serde_json::from_str(&std::fs::read_to_string(e.unwrap().path()).unwrap()).unwrap()
+        })
         .collect();
-    assert_eq!(agy_files.len(), 1);
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&agy_files[0]).unwrap()).unwrap();
-    assert_eq!(doc["provider"], "antigravity");
-    assert_eq!(doc["session_id"], "orca-cli-session");
-    assert_eq!(doc["turns"][0]["content"], "hello from orca");
+    assert_eq!(docs.len(), 3);
+    let mut ids: Vec<&str> = docs
+        .iter()
+        .map(|doc| {
+            assert_eq!(doc["provider"], "antigravity");
+            doc["session_id"].as_str().unwrap()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["app-session", "cli-session", "orca-session"]);
 
-    let out_agy2 = dir.path().join("out-agy2");
-    let agy2 = run_isolated(&[
-        "pull",
-        "--provider",
-        "antigravity-2",
-        "--all",
-        "--format",
-        "json",
-        "--output-dir",
-        out_agy2.to_str().unwrap(),
-    ]);
-    assert!(
-        agy2.status.success(),
-        "{}",
-        String::from_utf8_lossy(&agy2.stderr)
-    );
-    let agy2_count = std::fs::read_dir(&out_agy2)
-        .map(|rd| rd.count())
-        .unwrap_or(0);
-    assert_eq!(agy2_count, 0);
+    for removed in ["antigravity-2", "antigravity-2.0", "antigravity-ide"] {
+        let out_removed = dir.path().join(format!("out-{removed}"));
+        let res = run_isolated(&[
+            "pull",
+            "--provider",
+            removed,
+            "--all",
+            "--output-dir",
+            out_removed.to_str().unwrap(),
+        ]);
+        assert_eq!(res.status.code(), Some(64), "{removed} should be rejected");
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("not a recognized provider"),
+            "unexpected stderr for {removed}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
+#[test]
+fn antigravity_source_directory_deduplicates_duplicate_session_ids_by_newest_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("collected");
+
+    // Lexicographically earlier root (`a-app`) holds a NEWER transcript than later root (`z-cli`).
+    let write_root = |root_name: &str, text: &str, mtime_secs: u64| {
+        let logs = source
+            .join(root_name)
+            .join("brain/shared-session/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(
+            &mut &file,
+            format!(
+                concat!(
+                    r#"{{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-30T01:00:00Z","content":"{}"}}"#,
+                    "\n"
+                ),
+                text
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs))
+            .unwrap();
+    };
+
+    write_root("a-app", "newer app copy", 1_700_000_200);
+    write_root("z-cli", "older cli copy", 1_700_000_100);
+
+    for (out_name, session_flag) in [("out-all", None), ("out-one", Some("shared-session"))] {
+        let out = dir.path().join(out_name);
+        let mut args = vec![
+            "pull",
+            "--provider",
+            "antigravity",
+            "--source",
+            source.to_str().unwrap(),
+            "--format",
+            "json",
+            "--output-dir",
+            out.to_str().unwrap(),
+        ];
+        if let Some(id) = session_flag {
+            args.extend(["--session", id]);
+        }
+        let res = run_waylog(dir.path(), &args);
+        assert!(
+            res.status.success(),
+            "{out_name}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let files: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(doc["session_id"], "shared-session");
+        assert_eq!(doc["turns"][0]["content"], "newer app copy");
+    }
 }

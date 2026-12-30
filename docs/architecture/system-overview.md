@@ -21,7 +21,7 @@ WayLog is a local-first Rust CLI that turns coding-agent histories into readable
 - `exporter::entries` derives the whole hierarchy once — turns and the steps within them — so no format can show a step the other merges.
 - Direct source parsing bypasses discovery, treats supplied artifacts as authoritative, and still crosses the same `Provider::parse_sessions` seam. One native artifact may expand into multiple conversations; per-session failures stay isolated and selected IDs are filtered by the provider. Directory selection stays inside each provider.
 - Claude-family providers (`claude`, `qoder`, `qoderwork`) share JSONL parsing, active-branch DAG replay, and main-session enumeration while keeping product-specific storage discovery behind `Provider`.
-- Cursor (`state.vscdb`), Antigravity surfaces, and QoderWork are application-wide; Claude, Codex, Cursor CLI, DSH, Gemini, Grok, OpenCode, Pi, Qoder, and WorkBuddy are project-scoped.
+- Cursor (`state.vscdb`), Antigravity, and QoderWork are application-wide; Claude, Codex, Cursor CLI, DSH, Gemini, Grok, OpenCode, Pi, Qoder, and WorkBuddy are project-scoped.
 - `DiscoveryOptions` carries uniform discovery flags (`include_subagents`, `include_auto_reviews`) across providers that track subagents or automated reviews.
 - `Synchronizer` owns provider-independent sync behavior and status reporting, comparing rendered content when record counts match so native edits still update exports.
 - `SessionTracker` reconstructs provider-specific sync state from the exports already on disk, avoiding a second state store, and only considers the format being written.
