@@ -2,6 +2,18 @@
 
 User-facing features and critical fixes are documented here from version 0.3.0 onward.
 
+## [0.6.2] - 2026-12-30
+
+### Added
+
+- Structured JSON export (`--format json --include-tool-calls`): emit optional `"status": "running"` on in-progress asynchronous tool calls (when `is_error` is `null`) across Antigravity, Codex, Cursor, Gemini, Grok, and OpenCode, clearing `status` once a terminal `is_error` (`true`/`false`) or non-running result is recorded.
+
+### Fixed
+
+- Claude / Qoder / QoderWork: emit `is_error: false` for completed Anthropic `tool_result` blocks that omit `is_error` (preserving explicit `true`/`false` and keeping unpaired `tool_use` calls `null`), and retain pure `tool_result` sibling leaves whose parent `tool_use` is on the active branch so parallel tool batches stay paired instead of being pruned.
+- Codex: honor native tool outcome fields and derive missing `is_error` and `"running"` status strictly from Codex's deterministic outer runtime envelopes (closed JSON `exit_code`/active-PTY envelopes, shell `Exit code:` / `Process exited` / `Process running` headers, and `js_repl` `Script completed` / `Script failed` / `Script terminated` / `Script timed out` / `Script running with cell ID` headers).
+- Antigravity / Cursor / Gemini: preserve `"status": "running"` on partial or content-less in-progress tool records while preserving explicit empty terminal results (`result: ""`) on completed Antigravity `GENERIC` records.
+
 ## [0.6.1] - 2026-12-29
 
 ### Fixed
@@ -133,6 +145,7 @@ This release changes the export layout. Sessions whose message count changes are
 [0.3.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.1
 [0.3.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.0
 
+[0.6.2]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.2
 [0.6.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.1
 [0.6.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.0
 [0.5.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.5.0
