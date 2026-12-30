@@ -705,11 +705,15 @@ impl AntigravityEvent {
                 } else {
                     None
                 };
+                let is_running =
+                    is_error.is_none() && self.status.as_deref().is_some_and(status_is_running);
                 let result_text = match self.content {
                     Some(text) if !text.trim().is_empty() => Some(text),
-                    blank_or_none => error_text.or(blank_or_none),
+                    blank_or_none => error_text
+                        .or(blank_or_none)
+                        .filter(|text| is_error.is_some() || !text.is_empty()),
                 };
-                if is_error.is_none() && result_text.as_deref().is_none_or(str::is_empty) {
+                if is_error.is_none() && !is_running && result_text.is_none() {
                     return;
                 }
                 let mut payload = serde_json::Map::new();
@@ -723,6 +727,11 @@ impl AntigravityEvent {
                     payload.insert("is_error".into(), Value::Bool(is_error));
                 }
                 let mut tool_result = ChatMessage::tool(timestamp, Value::Object(payload));
+                if is_running {
+                    if let Some(tool) = tool_result.metadata.tool.as_mut() {
+                        tool.status = Some("running");
+                    }
+                }
                 if let Some(pending) = pending {
                     tool_result.metadata.tool_pair_id = Some(pending.pair_id);
                     tool_result.metadata.tool_call_id = pending.call_id;
@@ -1395,8 +1404,9 @@ mod tests {
                 "content": "orphan output"
             }),
             // Edge cases: native id preserved, error: false is not an error, RUNNING with
-            // empty content + proto3 exit_code: 0 is skipped (does not fabricate is_error: false),
-            // and content-less DONE avoids leaking synthetic wrapper keys into Markdown.
+            // empty content + proto3 exit_code: 0 keeps result/is_error null with status: "running",
+            // content-less DONE avoids leaking synthetic wrapper keys into Markdown, and
+            // DONE with explicit empty content preserves result: "".
             serde_json::json!({
                 "type": "PLANNER_RESPONSE",
                 "source": "MODEL",
@@ -1405,7 +1415,8 @@ mod tests {
                 "tool_calls": [
                     {"id": "native-1", "name": "final_tool", "args": {"k": 1}},
                     {"name": "bg_noop", "args": {}},
-                    {"name": "done_no_content", "args": {}}
+                    {"name": "done_no_content", "args": {}},
+                    {"name": "done_empty_content", "args": {}}
                 ]
             }),
             serde_json::json!({
@@ -1431,6 +1442,14 @@ mod tests {
                 "status": "DONE",
                 "created_at": "2026-12-20T01:00:14Z"
             }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "exit_code": 0,
+                "created_at": "2026-12-20T01:00:14Z",
+                "content": ""
+            }),
         ];
         std::fs::write(
             &transcript,
@@ -1452,11 +1471,12 @@ mod tests {
                 .unwrap();
         let parts = json_doc["turns"][1]["parts"].as_array().unwrap();
         let tools: Vec<&Value> = parts.iter().filter(|p| p["kind"] == "tool").collect();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         assert_eq!(tools[0]["tool_name"], "run_command");
         assert_eq!(tools[0]["result"], "Command exited with code 0.\nok");
         assert_eq!(tools[0]["is_error"], false);
+        assert!(tools[0].get("status").is_none());
         assert_eq!(tools[0]["tool_call_id"], Value::Null);
 
         assert_eq!(tools[1]["tool_name"], "read_file");
@@ -1465,11 +1485,13 @@ mod tests {
             "Encountered error in step execution: file does not exist"
         );
         assert_eq!(tools[1]["is_error"], true);
+        assert!(tools[1].get("status").is_none());
         assert_eq!(tools[1]["tool_call_id"], Value::Null);
 
         assert_eq!(tools[2]["tool_name"], "run_command");
         assert_eq!(tools[2]["result"], "Command exited with code 1.");
         assert_eq!(tools[2]["is_error"], true);
+        assert!(tools[2].get("status").is_none());
 
         assert_eq!(tools[3]["tool_name"], "run_command");
         assert_eq!(
@@ -1477,6 +1499,7 @@ mod tests {
             "Tool is running as a background task with task id: t-1"
         );
         assert_eq!(tools[3]["is_error"], Value::Null);
+        assert_eq!(tools[3]["status"], "running");
 
         assert_eq!(tools[4]["tool_name"], "run_command");
         assert_eq!(tools[4]["result"], "Step was canceled");
@@ -1489,6 +1512,7 @@ mod tests {
         assert_eq!(tools[6]["tool_name"], "interrupted_call");
         assert_eq!(tools[6]["result"], Value::Null);
         assert_eq!(tools[6]["is_error"], Value::Null);
+        assert!(tools[6].get("status").is_none());
 
         // Orphan GENERIC after ERROR_MESSAGE stands alone without stealing interrupted_call.
         assert_eq!(tools[7]["tool_name"], Value::Null);
@@ -1500,19 +1524,27 @@ mod tests {
         assert_eq!(tools[8]["is_error"], false);
         assert_eq!(tools[8]["tool_call_id"], "native-1");
 
-        // RUNNING with empty content & exit_code: 0 is skipped (does not fabricate result/is_error).
+        // RUNNING with empty content & proto3 exit_code: 0 keeps result/is_error null while
+        // preserving status: "running" (never fabricating result: "" or is_error: false).
         assert_eq!(tools[9]["tool_name"], "bg_noop");
         assert_eq!(tools[9]["result"], Value::Null);
         assert_eq!(tools[9]["is_error"], Value::Null);
+        assert_eq!(tools[9]["status"], "running");
 
         // Content-less DONE keeps result null and is_error false without leaking tool_result wrapper.
         assert_eq!(tools[10]["tool_name"], "done_no_content");
         assert_eq!(tools[10]["result"], Value::Null);
         assert_eq!(tools[10]["is_error"], false);
 
+        // Terminal DONE with explicit empty content preserves result: "".
+        assert_eq!(tools[11]["tool_name"], "done_empty_content");
+        assert_eq!(tools[11]["result"], "");
+        assert_eq!(tools[11]["is_error"], false);
+        assert!(tools[11].get("status").is_none());
+
         // Markdown with --include-tool-calls groups each call + result into one Tool section.
         let md_with_tools = crate::exporter::markdown::generate(&session, true);
-        assert_eq!(md_with_tools.matches("### 🛠️ Tool").count(), 11);
+        assert_eq!(md_with_tools.matches("### 🛠️ Tool").count(), 12);
         assert!(md_with_tools.contains("Command exited with code 0.\nok"));
         assert!(md_with_tools.contains("\"is_error\": true"));
         assert!(md_with_tools.contains("final result"));

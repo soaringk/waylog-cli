@@ -277,9 +277,39 @@ fn select_active_branch(events: Vec<ClaudeEvent>) -> Vec<ClaudeEvent> {
         })
         .collect();
 
-    let Some(active) = select_active_branch_indices(&nodes) else {
+    let Some(mut active) = select_active_branch_indices(&nodes) else {
         return events;
     };
+
+    // Parallel tool batches in Qoder/Claude JSONL chain `tool_use` events (`u1 -> u2 -> u3`)
+    // while each `tool_result` sets `parentUuid` directly to its matching `tool_use`
+    // (`r1 -> u1`, `r2 -> u2`, `r3 -> u3`) and the next turn continues from the last result.
+    // Keep pure `tool_result` sibling leaves whose parent `tool_use` is on the active branch.
+    let active_tool_uses_by_uuid: HashMap<&str, Vec<&str>> = active
+        .iter()
+        .filter_map(|&index| {
+            let event = &events[index];
+            let uuid = event.uuid.as_deref().filter(|u| !u.is_empty())?;
+            let ids = tool_use_ids(event);
+            (!ids.is_empty()).then_some((uuid, ids))
+        })
+        .collect();
+    if !active_tool_uses_by_uuid.is_empty() {
+        for (index, event) in events.iter().enumerate() {
+            if active.contains(&index) {
+                continue;
+            }
+            let Some(parent_uuid) = nodes[index].parent else {
+                continue;
+            };
+            let Some(parent_tool_uses) = active_tool_uses_by_uuid.get(parent_uuid) else {
+                continue;
+            };
+            if is_pure_tool_result_for(event, parent_tool_uses) {
+                active.insert(index);
+            }
+        }
+    }
 
     events
         .into_iter()
@@ -289,6 +319,38 @@ fn select_active_branch(events: Vec<ClaudeEvent>) -> Vec<ClaudeEvent> {
             keep.then_some(event)
         })
         .collect()
+}
+
+fn tool_use_ids(event: &ClaudeEvent) -> Vec<&str> {
+    if event.event_type != "assistant" {
+        return Vec::new();
+    }
+    let Some(ClaudeContent::Array(items)) = event.message.as_ref().map(|m| &m.content) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|item| item.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"))
+        .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn is_pure_tool_result_for(event: &ClaudeEvent, parent_tool_uses: &[&str]) -> bool {
+    if event.event_type != "user" {
+        return false;
+    }
+    let Some(ClaudeContent::Array(items)) = event.message.as_ref().map(|m| &m.content) else {
+        return false;
+    };
+    !items.is_empty()
+        && items.iter().all(|item| {
+            item.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+                && item
+                    .get("tool_use_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| parent_tool_uses.contains(&id))
+        })
 }
 
 #[async_trait]
@@ -438,7 +500,18 @@ fn parse_messages(event: ClaudeEvent, fallback_model: Option<&str>) -> Result<Pa
                 text_index += 1;
             }
             _ if is_tool_payload(&item) => {
+                // Anthropic Messages API `tool_result` blocks omit `is_error` on success
+                // and set `is_error: true` only on error.
+                let is_anthropic_tool_result =
+                    item.get("type").and_then(serde_json::Value::as_str) == Some("tool_result");
                 let mut tool = ChatMessage::tool(timestamp, item);
+                if is_anthropic_tool_result {
+                    if let Some(meta) = tool.metadata.tool.as_mut() {
+                        if meta.is_error.is_none() && meta.status.is_none() {
+                            meta.is_error = Some(false);
+                        }
+                    }
+                }
                 if is_assistant {
                     tool.metadata.model = model.clone();
                 }
@@ -690,13 +763,217 @@ mod tests {
             MessageRole::Assistant(AssistantOutput::Tool)
         );
         assert_eq!(messages[1].metadata.tool_call_id.as_deref(), Some("tool-1"));
+        assert_eq!(messages[1].metadata.tool.as_ref().unwrap().is_error, None);
         assert!(messages[1].content.contains("src/main.rs"));
         assert_eq!(
             messages[2].role,
             MessageRole::Assistant(AssistantOutput::Tool)
         );
         assert_eq!(messages[2].metadata.tool_call_id.as_deref(), Some("tool-1"));
+        assert_eq!(
+            messages[2].metadata.tool.as_ref().unwrap().is_error,
+            Some(false)
+        );
         assert!(messages[2].content.contains("file contents"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_result_omitted_is_error_defaults_to_false_while_preserving_explicit_and_unpaired(
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("tool-errors.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "s-err",
+                "message": {"role": "user", "content": "run checks"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s-err",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet",
+                    "content": [
+                        {"type": "tool_use", "id": "t-ok-omitted", "name": "Read", "input": {"path": "a.rs"}},
+                        {"type": "tool_use", "id": "t-ok-explicit", "name": "Read", "input": {"path": "b.rs"}},
+                        {"type": "tool_use", "id": "t-fail", "name": "Bash", "input": {"command": "false"}},
+                        {"type": "tool_use", "id": "t-unpaired", "name": "Bash", "input": {"command": "sleep 99"}}
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "s-err",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t-ok-omitted", "content": "fn a() {}"},
+                        {"type": "tool_result", "tool_use_id": "t-ok-explicit", "content": "fn b() {}", "is_error": false},
+                        {"type": "tool_result", "tool_use_id": "t-fail", "content": "Exit code 1", "is_error": true}
+                    ]
+                }
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        for provider in ["claude", "qoder", "qoderwork"] {
+            let session = parse_jsonl_session(&file, provider).await.unwrap();
+            let exported: serde_json::Value =
+                serde_json::from_str(&crate::exporter::json::generate(&session, true).unwrap())
+                    .unwrap();
+            let parts = exported["turns"][1]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 4);
+
+            assert_eq!(parts[0]["tool_call_id"], "t-ok-omitted");
+            assert_eq!(parts[0]["result"], "fn a() {}");
+            assert_eq!(parts[0]["is_error"], false);
+            assert!(parts[0].get("status").is_none());
+
+            assert_eq!(parts[1]["tool_call_id"], "t-ok-explicit");
+            assert_eq!(parts[1]["result"], "fn b() {}");
+            assert_eq!(parts[1]["is_error"], false);
+            assert!(parts[1].get("status").is_none());
+
+            assert_eq!(parts[2]["tool_call_id"], "t-fail");
+            assert_eq!(parts[2]["result"], "Exit code 1");
+            assert_eq!(parts[2]["is_error"], true);
+            assert!(parts[2].get("status").is_none());
+
+            // Unpaired tool_use has no tool_result and must stay is_error: null.
+            assert_eq!(parts[3]["tool_call_id"], "t-unpaired");
+            assert_eq!(parts[3]["result"], serde_json::Value::Null);
+            assert_eq!(parts[3]["is_error"], serde_json::Value::Null);
+            assert!(parts[3].get("status").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn active_branch_retains_parallel_tool_result_siblings_while_pruning_abandoned_branches()
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("parallel-tool-results.jsonl");
+        let events = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u0",
+                "parentUuid": null,
+                "sessionId": "s-par",
+                "message": {"role": "user", "content": "check files"}
+            }),
+            // Abandoned branch off u0 with its own tool_use + tool_result must stay pruned.
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "dead-tu",
+                "parentUuid": "u0",
+                "sessionId": "s-par",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "fc_dead", "name": "Read", "input": {"path": "dead"}}]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "dead-tr",
+                "parentUuid": "dead-tu",
+                "sessionId": "s-par",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fc_dead", "content": "dead output"}]}
+            }),
+            // Active parallel tool batch: tu1 -> tu2 -> tu3, with each tool_result pointing
+            // directly to its own tool_use and the next turn continuing from tr3.
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "tu1",
+                "parentUuid": "u0",
+                "sessionId": "s-par",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "fc_1", "name": "Bash", "input": {"cmd": "ok1"}}]}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "tu2",
+                "parentUuid": "tu1",
+                "sessionId": "s-par",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "fc_2", "name": "Bash", "input": {"cmd": "fail2"}}]}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "tu3",
+                "parentUuid": "tu2",
+                "sessionId": "s-par",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "fc_3", "name": "Read", "input": {"path": "ok3"}}]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "tr1",
+                "parentUuid": "tu1",
+                "sessionId": "s-par",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fc_1", "content": "out1"}]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "tr2",
+                "parentUuid": "tu2",
+                "sessionId": "s-par",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fc_2", "content": "Exit code 1", "is_error": true}]}
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "tr3",
+                "parentUuid": "tu3",
+                "sessionId": "s-par",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "fc_3", "content": "out3"}]}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "final",
+                "parentUuid": "tr3",
+                "sessionId": "s-par",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "all done"}]}
+            }),
+            serde_json::json!({
+                "type": "active-leaf",
+                "leafUuid": "final",
+                "sessionId": "s-par"
+            }),
+        ];
+        fs::write(
+            &file,
+            events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = parse_jsonl_session(&file, "qoder").await.unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_str(&crate::exporter::json::generate(&session, true).unwrap())
+                .unwrap();
+        let parts = exported["turns"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+
+        assert_eq!(parts[0]["tool_call_id"], "fc_1");
+        assert_eq!(parts[0]["result"], "out1");
+        assert_eq!(parts[0]["is_error"], false);
+
+        assert_eq!(parts[1]["tool_call_id"], "fc_2");
+        assert_eq!(parts[1]["result"], "Exit code 1");
+        assert_eq!(parts[1]["is_error"], true);
+
+        assert_eq!(parts[2]["tool_call_id"], "fc_3");
+        assert_eq!(parts[2]["result"], "out3");
+        assert_eq!(parts[2]["is_error"], false);
+
+        assert_eq!(parts[3]["kind"], "message");
+        assert_eq!(parts[3]["content"], "all done");
     }
 
     #[tokio::test]

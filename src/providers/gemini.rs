@@ -353,11 +353,17 @@ impl GeminiProvider {
                 tool.metadata.model = msg.model.clone();
                 records.push(tool);
                 if let Some(result) = result.filter(|result| !result.is_null()) {
+                    let is_error = status.as_deref().and_then(status_is_error);
                     let mut payload = serde_json::json!({"type":"tool_result", "tool_use_id":id, "content":result});
-                    if let Some(is_error) = status.as_deref().and_then(status_is_error) {
+                    if let Some(is_error) = is_error {
                         payload["is_error"] = Value::Bool(is_error);
                     }
                     let mut tool = ChatMessage::tool(None, payload);
+                    if is_error.is_none() && status.as_deref().is_some_and(status_is_running) {
+                        if let Some(meta) = tool.metadata.tool.as_mut() {
+                            meta.status = Some("running");
+                        }
+                    }
                     tool.metadata.model = msg.model.clone();
                     records.push(tool);
                 }
@@ -749,6 +755,20 @@ mod tests {
         ])
         .await;
         assert!(session.messages.is_empty());
+
+        // Running toolCall with streaming partial result preserves status: "running".
+        let running = parse_records(&[
+            serde_json::json!({"id":"u","type":"user","content":"build"}),
+            serde_json::json!({"id":"a","type":"gemini","content":"","toolCalls":[{"id":"c1","name":"run_shell_command","args":{"cmd":"cargo build"},"status":"executing","result":[{"text":"compiling..."}]}]}),
+        ])
+        .await;
+        let doc: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&running, true).unwrap())
+                .unwrap();
+        let tool_part = &doc["turns"][1]["parts"][0];
+        assert_eq!(tool_part["result"], "compiling...");
+        assert_eq!(tool_part["is_error"], Value::Null);
+        assert_eq!(tool_part["status"], "running");
     }
 
     #[tokio::test]

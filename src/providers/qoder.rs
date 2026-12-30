@@ -284,6 +284,13 @@ mod tests {
                             "callId": "call_1",
                             "name": "Bash",
                             "input": {"command": "raft inbox check"}
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "fc_2",
+                            "callId": "call_2",
+                            "name": "Read",
+                            "input": {"file_path": "README.md"}
                         }
                     ]
                 }
@@ -302,6 +309,11 @@ mod tests {
                             "tool_use_id": "fc_1",
                             "content": "Exit code 1",
                             "is_error": true
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "fc_2",
+                            "content": "# WayLog"
                         }
                     ]
                 }
@@ -369,6 +381,16 @@ mod tests {
         assert_eq!(tool_part["is_error"], true);
         assert_eq!(tool_part["tool_call_id"], "fc_1");
         assert_eq!(tool_part["model"], "ultimate");
+
+        let ok_part = &exported["turns"][1]["parts"][1];
+        assert_eq!(ok_part["kind"], "tool");
+        assert_eq!(ok_part["tool_name"], "Read");
+        assert_eq!(ok_part["arguments"], json!({"file_path": "README.md"}));
+        assert_eq!(ok_part["result"], "# WayLog");
+        assert_eq!(ok_part["is_error"], false);
+        assert!(ok_part.get("status").is_none());
+        assert_eq!(ok_part["tool_call_id"], "fc_2");
+        assert_eq!(ok_part["model"], "ultimate");
 
         let parsed_empty = provider.parse_session(&empty_root).await.unwrap();
         assert_eq!(parsed_empty.project_path, PathBuf::from("/"));

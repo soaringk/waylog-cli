@@ -97,6 +97,9 @@ pub struct ToolMetadata {
     pub result: Option<Value>,
     /// Error status recorded natively by the provider, when available.
     pub is_error: Option<bool>,
+    /// Normalized non-terminal execution status (`"running"` when an asynchronous
+    /// tool is still in progress and `is_error` is `None`).
+    pub status: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,11 +255,13 @@ pub(crate) fn extract_tool_metadata(payload: &Value) -> ToolMetadata {
         return ToolMetadata::default();
     };
 
+    let is_error = extract_tool_is_error(object);
     ToolMetadata {
         tool_name: extract_tool_name(object),
         arguments: extract_tool_arguments(object),
         result: extract_tool_result(object),
-        is_error: extract_tool_is_error(object),
+        is_error,
+        status: extract_tool_status(object, is_error),
     }
 }
 
@@ -445,6 +450,29 @@ pub(crate) fn status_is_error(status: &str) -> Option<bool> {
         "completed" | "success" | "done" => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn status_is_running(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running" | "in_progress" | "executing"
+    )
+}
+
+fn extract_tool_status(
+    object: &serde_json::Map<String, Value>,
+    is_error: Option<bool>,
+) -> Option<&'static str> {
+    if is_error.is_some() {
+        return None;
+    }
+    let raw = object
+        .get("state")
+        .and_then(Value::as_object)
+        .and_then(|state| state.get("status"))
+        .or_else(|| object.get("status"))
+        .and_then(Value::as_str)?;
+    status_is_running(raw).then_some("running")
 }
 
 fn extract_tool_is_error(object: &serde_json::Map<String, Value>) -> Option<bool> {
@@ -988,6 +1016,7 @@ mod tests {
                 arguments: Some(serde_json::json!({"CommandLine": "ls"})),
                 result: None,
                 is_error: None,
+                status: None,
             })
         );
 
@@ -1008,6 +1037,7 @@ mod tests {
                 arguments: Some(serde_json::json!({"type": "search", "query": "rust"})),
                 result: None,
                 is_error: None,
+                status: None,
             })
         );
 
@@ -1016,6 +1046,12 @@ mod tests {
         assert_eq!(status_is_error("CANCELED"), Some(true));
         assert_eq!(status_is_error("INVALID"), Some(true));
         assert_eq!(status_is_error("RUNNING"), None);
+        assert!(status_is_running("RUNNING"));
+        assert!(status_is_running("in_progress"));
+        assert!(status_is_running("executing"));
+        assert!(!status_is_running("pending"));
+        assert!(!status_is_running("scheduled"));
+        assert!(!status_is_running("DONE"));
 
         let qoder_call = ChatMessage::tool(
             None,
@@ -1036,6 +1072,7 @@ mod tests {
                 arguments: Some(serde_json::json!({"pattern": "TODO"})),
                 result: None,
                 is_error: None,
+                status: None,
             })
         );
 

@@ -391,7 +391,22 @@ impl CodexProvider {
     ) -> Result<Vec<ChatMessage>> {
         let timestamp = timestamp.and_then(parse_rfc3339);
         if is_tool_payload(&payload) {
-            return Ok(vec![ChatMessage::tool(timestamp, payload)]);
+            let outcome = infer_codex_output_outcome(&payload);
+            let has_explicit_is_error = payload.get("is_error").and_then(Value::as_bool).is_some()
+                || payload.get("isError").and_then(Value::as_bool).is_some();
+            let mut message = ChatMessage::tool(timestamp, payload);
+            if let Some(tool) = message.metadata.tool.as_mut() {
+                if !has_explicit_is_error && tool.is_error != Some(true) {
+                    if let Some(is_error) = outcome.0 {
+                        tool.is_error = Some(is_error);
+                        tool.status = None;
+                    } else if let Some(status) = outcome.1 {
+                        tool.is_error = None;
+                        tool.status = Some(status);
+                    }
+                }
+            }
+            return Ok(vec![message]);
         }
 
         if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -469,6 +484,195 @@ impl CodexProvider {
                 .collect(),
         )
     }
+}
+
+/// Infer structured `(is_error, status)` strictly from Codex's own deterministic outer
+/// runtime envelopes on tool outputs (never by guessing keywords inside arbitrary stdout).
+fn infer_codex_output_outcome(payload: &Value) -> (Option<bool>, Option<&'static str>) {
+    if !matches!(
+        payload.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output" | "local_shell_call_output")
+    ) {
+        return (None, None);
+    }
+
+    let Some(output) = payload.get("output") else {
+        return (None, None);
+    };
+
+    match output {
+        Value::Object(obj) => infer_codex_json_envelope(obj),
+        Value::String(text) => infer_codex_string_envelope(text, true),
+        Value::Array(items) => {
+            let Some(first_text) = items
+                .first()
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+            else {
+                return (None, None);
+            };
+            // Multi-part `input_text` arrays place Codex's runtime header in `items[0]`
+            // and script stdout in later blocks; only parse JSON if the entire output is
+            // a single text block.
+            infer_codex_string_envelope(first_text, items.len() == 1)
+        }
+        _ => (None, None),
+    }
+}
+
+fn infer_codex_string_envelope(
+    text: &str,
+    allow_json_envelope: bool,
+) -> (Option<bool>, Option<&'static str>) {
+    if allow_json_envelope && text.trim_start().starts_with('{') {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) {
+            return infer_codex_json_envelope(&obj);
+        }
+    }
+    infer_codex_text_envelope(text)
+}
+
+fn infer_codex_json_envelope(
+    obj: &serde_json::Map<String, Value>,
+) -> (Option<bool>, Option<&'static str>) {
+    if !obj.get("output").is_some_and(Value::is_string) {
+        return (None, None);
+    }
+    // Codex shell / apply_patch JSON envelope: {"output": "...", "metadata": {"exit_code": N, ...}}
+    if obj
+        .keys()
+        .all(|key| matches!(key.as_str(), "output" | "metadata"))
+    {
+        if let Some(code) = obj
+            .get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|meta| meta.get("exit_code"))
+            .and_then(Value::as_i64)
+        {
+            return (Some(code != 0), None);
+        }
+        return (None, None);
+    }
+    // Codex unified_exec JSON envelope (closed key set with string `output`).
+    const EXEC_ENVELOPE_KEYS: &[&str] = &[
+        "output",
+        "exit_code",
+        "chunk_id",
+        "session_id",
+        "wall_time_seconds",
+        "duration_seconds",
+        "original_token_count",
+        "total_output_lines",
+        "process_id",
+    ];
+    if !obj
+        .keys()
+        .all(|key| EXEC_ENVELOPE_KEYS.contains(&key.as_str()))
+    {
+        return (None, None);
+    }
+    if let Some(code) = obj.get("exit_code").and_then(Value::as_i64) {
+        return (Some(code != 0), None);
+    }
+    let has_chunk_id = obj
+        .get("chunk_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty());
+    let has_session_id = obj.get("session_id").is_some_and(|value| {
+        value.is_i64() || value.is_u64() || value.as_str().is_some_and(|s| !s.is_empty())
+    });
+    if has_chunk_id && has_session_id {
+        return (None, Some("running"));
+    }
+    (None, None)
+}
+
+fn infer_codex_text_envelope(text: &str) -> (Option<bool>, Option<&'static str>) {
+    let mut lines = text.lines().map(str::trim_end);
+    let Some(first) = lines.next() else {
+        return (None, None);
+    };
+
+    // 1. Codex js_repl (`exec` / `wait`) fixed header block:
+    //    Line 1 is a known `Script ...` status header, followed by `Wall time ...` / `Output:`.
+    if let Some(outcome) = parse_codex_script_header_line(first) {
+        let has_js_repl_structure = lines
+            .clone()
+            .take(3)
+            .any(|line| line == "Output:" || line.starts_with("Wall time "));
+        if has_js_repl_structure {
+            return outcome;
+        }
+    }
+
+    // 2. Codex shell / unified_exec fixed header block:
+    //    Every leading line before `Output:` must be a recognized Codex shell header.
+    let mut outcome = None;
+    let mut saw_wall_time = false;
+    let mut saw_output_marker = false;
+    let mut all_lines_consumed = true;
+    for (idx, line) in std::iter::once(first).chain(lines).enumerate() {
+        if line == "Output:" {
+            saw_output_marker = true;
+            break;
+        }
+        if idx >= 6 {
+            all_lines_consumed = false;
+            break;
+        }
+        if let Some(parsed) = parse_codex_shell_header_line(line) {
+            outcome = Some(parsed);
+            continue;
+        }
+        if line.starts_with("Wall time: ") {
+            saw_wall_time = true;
+            continue;
+        }
+        if line.starts_with("Chunk ID: ")
+            || line.starts_with("Original token count: ")
+            || line.starts_with("Total output lines: ")
+        {
+            continue;
+        }
+        return (None, None);
+    }
+
+    if let Some(outcome) = outcome {
+        if saw_output_marker || (saw_wall_time && all_lines_consumed) {
+            return outcome;
+        }
+    }
+
+    (None, None)
+}
+
+fn parse_codex_script_header_line(line: &str) -> Option<(Option<bool>, Option<&'static str>)> {
+    match line {
+        "Script completed" => Some((Some(false), None)),
+        "Script failed" | "Script terminated" | "Script timed out" => Some((Some(true), None)),
+        _ => {
+            let cell_id = line.strip_prefix("Script running with cell ID ")?;
+            (!cell_id.is_empty() && !cell_id.contains(char::is_whitespace))
+                .then_some((None, Some("running")))
+        }
+    }
+}
+
+fn parse_codex_shell_header_line(line: &str) -> Option<(Option<bool>, Option<&'static str>)> {
+    if let Some(code_str) = line
+        .strip_prefix("Exit code: ")
+        .or_else(|| line.strip_prefix("Process exited with code "))
+    {
+        let code = code_str.trim().parse::<i64>().ok()?;
+        return Some((Some(code != 0), None));
+    }
+    if let Some(session_id) = line.strip_prefix("Process running with session ID ") {
+        let session_id = session_id.trim();
+        if !session_id.is_empty() && !session_id.contains(char::is_whitespace) {
+            return Some((None, Some("running")));
+        }
+    }
+    None
 }
 
 /// Strip inline Codex ambient browser context prefix when attached to a user prompt.
@@ -1491,7 +1695,8 @@ mod tests {
         assert_eq!(parts[0]["tool_name"], "exec");
         assert_eq!(parts[0]["arguments"], "text('ok');");
         assert_eq!(parts[0]["result"], "Script completed\nOutput:\nok");
-        assert_eq!(parts[0]["is_error"], Value::Null);
+        assert_eq!(parts[0]["is_error"], false);
+        assert!(parts[0].get("status").is_none());
         assert_eq!(parts[0]["tool_call_id"], "call_exec");
         assert_eq!(parts[0]["model"], "gpt-5.4");
 
@@ -1503,7 +1708,250 @@ mod tests {
         );
         assert_eq!(parts[1]["result"], "done");
         assert_eq!(parts[1]["is_error"], Value::Null);
+        assert!(parts[1].get("status").is_none());
         assert_eq!(parts[1]["tool_call_id"], "call_wait");
+    }
+
+    #[tokio::test]
+    async fn infers_codex_tool_is_error_and_running_status_strictly_from_runtime_envelopes() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("tool-outcomes.jsonl");
+        let call = |id: &str, name: &str| {
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T00:00:01Z",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": "{}"
+                }
+            })
+        };
+        let output = |kind: &str, id: &str, out: Value| {
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T00:00:02Z",
+                "payload": {
+                    "type": kind,
+                    "call_id": id,
+                    "output": out
+                }
+            })
+        };
+
+        let lines = [
+            serde_json::json!({"type": "session_meta", "payload": {"id": "s-err", "cwd": dir.path()}}),
+            serde_json::json!({"type": "response_item", "timestamp": "2026-12-29T00:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check tools"}]}}),
+            // 0: JSON metadata.exit_code == 0 with scary Error:/permission denied stdout -> is_error: false
+            call("c0", "shell_command"),
+            output("function_call_output", "c0", Value::String(serde_json::json!({
+                "output": "Error: permission denied\nExit code: 1\n",
+                "metadata": {"exit_code": 0, "duration_seconds": 0.1}
+            }).to_string())),
+            // 1: JSON metadata.exit_code != 0 -> is_error: true
+            call("c1", "apply_patch"),
+            output("custom_tool_call_output", "c1", Value::String(serde_json::json!({
+                "output": "apply_patch verification failed",
+                "metadata": {"exit_code": 1}
+            }).to_string())),
+            // 2: Top-level JSON exit_code == 0 -> is_error: false
+            call("c2", "exec_command"),
+            output("local_shell_call_output", "c2", Value::String(serde_json::json!({
+                "chunk_id": "abc123",
+                "exit_code": 0,
+                "output": "ok"
+            }).to_string())),
+            // 3: Top-level JSON exit_code != 0 -> is_error: true
+            call("c3", "exec_command"),
+            output("local_shell_call_output", "c3", Value::String(serde_json::json!({
+                "chunk_id": "abc124",
+                "exit_code": 127,
+                "output": "not found"
+            }).to_string())),
+            // 4: Exit code: 0 text envelope with Error:/permission denied in cat stdout -> is_error: false
+            call("c4", "exec_command"),
+            output("function_call_output", "c4", Value::String(
+                "Exit code: 0\nWall time: 0.1 seconds\nOutput:\nError: something\npermission denied\nExit code: 1\n".into()
+            )),
+            // 5: Exit code: 2 text envelope -> is_error: true
+            call("c5", "exec_command"),
+            output("function_call_output", "c5", Value::String(
+                "Exit code: 2\nWall time: 0.2 seconds\nOutput:\nfailed".into()
+            )),
+            // 6: Chunk ID + Process exited with code 0 with Error: stdout -> is_error: false
+            call("c6", "exec_command"),
+            output("function_call_output", "c6", Value::String(
+                "Chunk ID: 87126e\nWall time: 0.05 seconds\nProcess exited with code 0\nOutput:\nError: permission denied".into()
+            )),
+            // 7: Chunk ID + Process exited with code 1 -> is_error: true
+            call("c7", "exec_command"),
+            output("function_call_output", "c7", Value::String(
+                "Chunk ID: 87126f\nWall time: 0.05 seconds\nProcess exited with code 1\nOutput:\nboom".into()
+            )),
+            // 8: Chunk ID + Process running with session ID -> is_error: null, status: "running"
+            call("c8", "exec_command"),
+            output("function_call_output", "c8", Value::String(
+                "Chunk ID: 871270\nWall time: 1.00 seconds\nProcess running with session ID 42\nOutput:\nworking".into()
+            )),
+            // 9: js_repl input_text array Script completed (stdout contains Error: & permission denied) -> is_error: false
+            call("c9", "exec"),
+            output("custom_tool_call_output", "c9", serde_json::json!([
+                {"type": "input_text", "text": "Script completed\nWall time 1.2 seconds\nOutput:\n"},
+                {"type": "input_text", "text": "Error: permission denied\nScript failed\n"}
+            ])),
+            // 10: js_repl input_text array Script failed -> is_error: true
+            call("c10", "exec"),
+            output("custom_tool_call_output", "c10", serde_json::json!([
+                {"type": "input_text", "text": "Script failed\nWall time 0.3 seconds\nOutput:\n"},
+                {"type": "input_text", "text": "Script error:\nTypeError: boom"}
+            ])),
+            // 11: js_repl wait Script terminated -> is_error: true
+            call("c11", "wait"),
+            output("function_call_output", "c11", Value::String(
+                "Script terminated\nWall time 0.0 seconds\nOutput:\n".into()
+            )),
+            // 12: js_repl Script running with cell ID -> is_error: null, status: "running"
+            call("c12", "exec"),
+            output("custom_tool_call_output", "c12", Value::String(
+                "Script running with cell ID g17:1\nWall time 31.0 seconds\nOutput:\n".into()
+            )),
+            // 13: Arbitrary user JSON containing `"status": "RUNNING"` -> must NOT guess; is_error: null, no status
+            call("c13", "exec"),
+            output("custom_tool_call_output", "c13", Value::String(serde_json::json!({
+                "id": 98014554,
+                "status": "RUNNING"
+            }).to_string())),
+            // 14: Unwrapped raw text containing `Error:` and `Process exited with code 1` -> is_error: null, no status
+            call("c14", "mcp_read"),
+            output("function_call_output", "c14", Value::String(
+                "Error: permission denied\nProcess exited with code 1\n".into()
+            )),
+            // 15: JSON object (non-string) active PTY envelope (chunk_id + session_id) -> status: "running"
+            call("c15", "exec_command"),
+            output("local_shell_call_output", "c15", serde_json::json!({
+                "chunk_id": "a03287",
+                "wall_time_seconds": 1.0,
+                "session_id": 14075,
+                "output": ""
+            })),
+            // 16: JSON active PTY with null session_id -> must NOT classify as running
+            call("c16", "exec_command"),
+            output("local_shell_call_output", "c16", serde_json::json!({
+                "chunk_id": "a03288",
+                "session_id": Value::Null,
+                "output": "done"
+            })),
+            // 17: MCP JSON containing `exit_code: 137` (not a Codex outer envelope) -> is_error: null
+            call("c17", "mcp_docker_inspect"),
+            output("function_call_output", "c17", Value::String(serde_json::json!({
+                "container": "worker",
+                "exit_code": 137,
+                "reason": "OOMKilled"
+            }).to_string())),
+            // 18: MCP search JSON containing `chunk_id` + `session_id` + `text` -> must NOT be running
+            call("c18", "mcp_search"),
+            output("function_call_output", "c18", Value::String(serde_json::json!({
+                "chunk_id": "chk_1",
+                "session_id": "ses_42",
+                "text": "matched snippet"
+            }).to_string())),
+            // 19: MCP CI report / plain English prose with unanchored prefixes -> is_error: null
+            call("c19", "mcp_ci"),
+            output("function_call_output", "c19", Value::String(
+                "Exit code: 1\nReason: OOM".into()
+            )),
+            call("c20", "mcp_notes"),
+            output("function_call_output", "c20", Value::String(
+                "Script failed to deploy to staging".into()
+            )),
+            call("c21", "mcp_notes"),
+            output("function_call_output", "c21", Value::String(
+                "Script running on host web-01".into()
+            )),
+            // 22: Outer Responses API `status: "completed"` must NOT mask `Exit code: 1` inside output
+            call("c22", "exec_command"),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T00:00:02Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c22",
+                    "status": "completed",
+                    "output": "Exit code: 1\nWall time: 0.1 seconds\nOutput:\nboom"
+                }
+            }),
+            // 23: Outer `status: "in_progress"` + `Exit code: 0` resolves cleanly to `is_error: false` with no `status`
+            call("c23", "exec_command"),
+            serde_json::json!({
+                "type": "response_item",
+                "timestamp": "2026-12-29T00:00:02Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "c23",
+                    "status": "in_progress",
+                    "output": "Exit code: 0\nWall time: 0.1 seconds\nOutput:\nok"
+                }
+            }),
+        ];
+        fs::write(
+            &file,
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .await
+        .unwrap();
+
+        let session = CodexProvider::new().parse_session(&file).await.unwrap();
+        let exported: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&session, true).unwrap())
+                .unwrap();
+        let parts = exported["turns"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 24);
+
+        let expected: &[(Value, Option<&str>)] = &[
+            (Value::Bool(false), None), // c0: JSON metadata.exit_code == 0 (with Error: stdout)
+            (Value::Bool(true), None),  // c1: JSON metadata.exit_code == 1
+            (Value::Bool(false), None), // c2: JSON top-level exit_code == 0
+            (Value::Bool(true), None),  // c3: JSON top-level exit_code == 127
+            (Value::Bool(false), None), // c4: Exit code: 0 (with Error: + Exit code: 1 in stdout)
+            (Value::Bool(true), None),  // c5: Exit code: 2
+            (Value::Bool(false), None), // c6: Chunk ID + Process exited with code 0
+            (Value::Bool(true), None),  // c7: Chunk ID + Process exited with code 1
+            (Value::Null, Some("running")), // c8: Chunk ID + Process running with session ID
+            (Value::Bool(false), None), // c9: js_repl array Script completed (with Error: stdout)
+            (Value::Bool(true), None),  // c10: js_repl array Script failed
+            (Value::Bool(true), None),  // c11: js_repl wait Script terminated
+            (Value::Null, Some("running")), // c12: js_repl Script running with cell ID
+            (Value::Null, None),        // c13: arbitrary user JSON status
+            (Value::Null, None),        // c14: unwrapped raw text
+            (Value::Null, Some("running")), // c15: JSON object active PTY
+            (Value::Null, None),        // c16: JSON PTY with null session_id
+            (Value::Null, None),        // c17: MCP JSON with exit_code
+            (Value::Null, None),        // c18: MCP JSON with chunk_id + session_id
+            (Value::Null, None),        // c19: MCP CI report with Exit code: 1\nReason:
+            (Value::Null, None),        // c20: plain English Script failed ...
+            (Value::Null, None),        // c21: plain English Script running ...
+            (Value::Bool(true), None),  // c22: outer status=completed does not mask Exit code: 1
+            (Value::Bool(false), None), // c23: outer status=in_progress cleared by Exit code: 0
+        ];
+
+        for (index, (exp_err, exp_status)) in expected.iter().enumerate() {
+            assert_eq!(
+                &parts[index]["is_error"], exp_err,
+                "c{index} is_error mismatch: {}",
+                parts[index]
+            );
+            assert_eq!(
+                parts[index].get("status").and_then(Value::as_str),
+                *exp_status,
+                "c{index} status mismatch: {}",
+                parts[index]
+            );
+        }
     }
 
     #[tokio::test]

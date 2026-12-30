@@ -108,7 +108,7 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 
 一个 `tool` part 就是一次完整交互：保留可读的 `content`，并在顶层统一提供 `tool_name`、`arguments`、`result`、`is_error`、`tool_call_id` 五个结构化字段，通过 `tool_call_id` 配对调用与结果。provider 会把并行调用成批写入，因此结果按 id 匹配，而不按位置匹配。没有匹配 id 的 tool 记录单独成为一个 part，按记录顺序排列，因为没有任何信息能把它关联到某次调用。`message_count` 统计 provider 写下的记录数，因此一次配对的交互计为两条。
 
-不要靠匹配 Markdown 标题来还原结构：消息正文里可能出现与标题完全相同的行，因此从 Markdown 抽取本质上只能是近似的，这正是 `--format json` 存在的原因。缺失的值保持 `null`；每个 `tool` part 均带有 `tool_name`、`arguments`、`result`、`is_error`、`tool_call_id`（缺失时为 `null`），`model`、`tokens`、`tool_calls`、`thoughts` 只在 provider 确实记录时出现。
+不要靠匹配 Markdown 标题来还原结构：消息正文里可能出现与标题完全相同的行，因此从 Markdown 抽取本质上只能是近似的，这正是 `--format json` 存在的原因。缺失的值保持 `null`；每个 `tool` part 均带有 `tool_name`、`arguments`、`result`、`is_error`、`tool_call_id`（缺失时为 `null`），`status`（仅在异步工具运行中且 `is_error` 为 `null` 时输出 `"running"`）、`model`、`tokens`、`tool_calls`、`thoughts` 只在适用且有记录时出现。
 
 两种格式内容一致，文件名相同、仅扩展名不同，因此同一目录可以同时存放两者。
 
@@ -146,13 +146,13 @@ source 目录可以包含贡献者子目录。每个下载后的 provider 目录
 
 `--include-subagents` 对所有标记子会话的 provider 生效（`antigravity*`、`codex`、`cursor`、`cursor-cli`、`dsh`、`gemini`、`grok`、`opencode`），默认跳过子 Agent 会话。
 
-Claude 系列的源目录扫描会排除子会话记录；显式导入子会话或 sidechain 会报错，因为它们可能复用父会话身份。解析时按 `uuid`/`parentUuid`/`logicalParentUuid`（及 Qoder `active-leaf`）重放活跃分支，并按 `message.id` 去重流式用量。
+Claude 系列的源目录扫描会排除子会话记录；显式导入子会话或 sidechain 会报错，因为它们可能复用父会话身份。解析时按 `uuid`/`parentUuid`/`logicalParentUuid`（及 Qoder `active-leaf`）重放活跃分支、按 `message.id` 去重流式用量，并遵循 Anthropic `tool_result` 协议语义将省略 `is_error` 的已完成 `tool_result` 输出为 `is_error: false`（未配对的 `tool_use` 保持 `is_error: null`）。
 
 DSH 会跳过内部的 `system/message` 与 `developer/message` 提示词，使导出与 App 中人类可见对话保持一致。
 
 Qoder 按当前项目查找会话。QoderWork 任务通常没有工作目录，因此 `waylog pull --provider qoderwork` 会把全部 QoderWork 会话汇总到当前 WayLog 历史目录。
 
-Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。普通子 Agent 会话与自动审批会话（如 Guardian review）默认分别跳过，可按需通过 `--include-subagents` 和 `--include-auto-reviews` 独立开启。解析以 `response_item` 为唯一真值来源（无前置消息时回退 `compacted.replacement_history`），过滤内部 `developer` 提示及 harness 注入的 `user` 脚手架以还原人类可见轮次，并从 `turn_context` 与 `token_count` 归属模型和 token 用量。
+Codex 同时读取 `~/.codex/sessions/` 和 `~/.codex/archived_sessions/`，按项目拉取时仅匹配当前项目，`--all` 模式下收集全部记录。普通子 Agent 会话与自动审批会话（如 Guardian review）默认分别跳过，可按需通过 `--include-subagents` 和 `--include-auto-reviews` 独立开启。解析以 `response_item` 为唯一真值来源（无前置消息时回退 `compacted.replacement_history`），过滤内部 `developer` 提示及 harness 注入的 `user` 脚手架以还原人类可见轮次，保留原生工具结果字段，并在缺失时仅基于 Codex 自身的确定性外层封装（封闭 JSON `exit_code` / 活动 PTY 封装、shell `Exit code:` / `Process exited` / `Process running` 头块，以及 `js_repl` 的 `Script completed` / `Script failed` / `Script terminated` / `Script timed out` / `Script running with cell ID` 头块）推导工具 `is_error` 与 `"running"` 状态，并从 `turn_context` 与 `token_count` 归属模型和 token 用量。
 
 Gemini 支持 JSON 快照与 JSONL 日志，同一会话同时存在时优先使用 `.jsonl`，并按原记录顺序重放消息替换、完整检查点、`$patch` 局部更新（含工具状态变化）及 rewind。`--source` 指定的文件始终按提供内容解析。优先使用非空的 `displayContent`，保留已记录的思考摘要，并在 `--include-tool-calls` 模式下导出工具调用和结果。缺失或无效的时间保持为空；项目路径从 `.project_root` 读取，不把哈希值当作工作目录。
 

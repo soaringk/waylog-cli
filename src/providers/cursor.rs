@@ -563,18 +563,21 @@ impl Provider for CursorProvider {
                             message.metadata.tokens = metadata.tokens.clone();
                             messages.push(message);
                             if let Some(result) = result.filter(|v| !v.is_null()) {
+                                let status = native.get("status").and_then(Value::as_str);
+                                let is_error = status.and_then(status_is_error);
                                 let mut payload = serde_json::json!({"content": result});
                                 if let Some(call_id) = call_id {
                                     payload["tool_use_id"] = Value::String(call_id.into());
                                 }
-                                if let Some(is_error) = native
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .and_then(status_is_error)
-                                {
+                                if let Some(is_error) = is_error {
                                     payload["is_error"] = Value::Bool(is_error);
                                 }
                                 let mut message = ChatMessage::tool(None, payload);
+                                if is_error.is_none() && status.is_some_and(status_is_running) {
+                                    if let Some(tool) = message.metadata.tool.as_mut() {
+                                        tool.status = Some("running");
+                                    }
+                                }
                                 message.metadata.model = model.clone();
                                 messages.push(message);
                             }
@@ -976,5 +979,32 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(texts, vec!["one", "two", "ten"]);
+
+        // Running toolFormerData with non-null partial result preserves status: "running".
+        let conn = Connection::open(&file).unwrap();
+        insert(
+            &conn,
+            "bubbleId:running-tool:1",
+            serde_json::json!({"type": 1, "text": "run"}),
+        );
+        insert(
+            &conn,
+            "bubbleId:running-tool:2",
+            serde_json::json!({"type": 2, "toolFormerData": {"name": "run_terminal_cmd", "toolCallId": "tc-run", "status": "running", "result": "building..."}}),
+        );
+        drop(conn);
+        let running_session = CursorProvider::new()
+            .parse_sessions(&file, Some("running-tool"))
+            .await
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        let doc: Value =
+            serde_json::from_str(&crate::exporter::json::generate(&running_session, true).unwrap())
+                .unwrap();
+        let tool_part = &doc["turns"][1]["parts"][0];
+        assert_eq!(tool_part["result"], "building...");
+        assert_eq!(tool_part["is_error"], Value::Null);
+        assert_eq!(tool_part["status"], "running");
     }
 }

@@ -80,6 +80,13 @@ fn part_record<'a>(records: &Part<'a>) -> PartRecord<'a> {
         let is_error = second_meta
             .and_then(|meta| meta.is_error)
             .or_else(|| first_meta.and_then(|meta| meta.is_error));
+        let status = if is_error.is_some() {
+            None
+        } else if second.is_some() {
+            second_meta.and_then(|meta| meta.status)
+        } else {
+            first_meta.and_then(|meta| meta.status)
+        };
         let tool_call_id = part
             .metadata
             .tool_call_id
@@ -91,6 +98,7 @@ fn part_record<'a>(records: &Part<'a>) -> PartRecord<'a> {
             arguments,
             result,
             is_error,
+            status,
             tool_call_id,
         }
     });
@@ -170,6 +178,8 @@ struct ToolPartFields<'a> {
     arguments: Option<&'a Value>,
     result: Option<Value>,
     is_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a str>,
     tool_call_id: Option<&'a str>,
 }
 
@@ -398,5 +408,49 @@ mod tests {
         assert_eq!(parts[2]["result"], "fn main() {}");
         assert_eq!(parts[2]["is_error"], false);
         assert_eq!(parts[2]["tool_call_id"], "oc-1");
+        assert!(parts[2].get("status").is_none());
+
+        // In-progress tool carries optional `status: "running"` alongside `is_error: null`,
+        // while a subsequent paired non-running result clears the call's old `running` status.
+        let running_only = ChatMessage::tool(
+            ts,
+            serde_json::json!({
+                "type": "tool",
+                "tool": "bash",
+                "callID": "oc-run",
+                "state": {"status": "running", "input": {"cmd": "sleep 5"}}
+            }),
+        );
+        let call_then_done = ChatMessage::tool(
+            ts,
+            serde_json::json!({
+                "type": "tool_call",
+                "call_id": "c-fin",
+                "name": "bash",
+                "status": "in_progress"
+            }),
+        );
+        let plain_result = ChatMessage::tool(
+            ts,
+            serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": "c-fin",
+                "content": "finished"
+            }),
+        );
+        let status_session = self::session(vec![
+            message(MessageRole::User, "run"),
+            running_only,
+            call_then_done,
+            plain_result,
+        ]);
+        let status_doc: Value =
+            serde_json::from_str(&generate(&status_session, true).unwrap()).unwrap();
+        let status_parts = status_doc["turns"][1]["parts"].as_array().unwrap();
+        assert_eq!(status_parts[0]["is_error"], Value::Null);
+        assert_eq!(status_parts[0]["status"], "running");
+        assert_eq!(status_parts[1]["result"], "finished");
+        assert_eq!(status_parts[1]["is_error"], Value::Null);
+        assert!(status_parts[1].get("status").is_none());
     }
 }
