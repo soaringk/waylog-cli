@@ -723,10 +723,9 @@ fn parse_human_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     } else {
         let (sign, rest): (i32, &str) = if let Some(r) = tz_inner.strip_prefix('+') {
             (1, r)
-        } else if let Some(r) = tz_inner.strip_prefix('-') {
-            (-1, r)
         } else {
-            return None;
+            let r = tz_inner.strip_prefix('-')?;
+            (-1, r)
         };
         let (hours_str, mins_str) = rest.split_once(':').unwrap_or((rest, "0"));
         let hours: u32 = hours_str.parse().ok()?;
@@ -855,7 +854,7 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);
@@ -896,10 +895,10 @@ fn md5_hex(input: &[u8]) -> String {
     let mut c0: u32 = 0x98badcfe;
     let mut d0: u32 = 0x10325476;
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*word);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -1103,7 +1102,7 @@ mod tests {
         create_store(
             &sub_dir,
             json!({"createdAt": 1_775_485_900_000_i64, "subagentInfo": {"parent": "ses-1"}}),
-            &[u2.clone()],
+            std::slice::from_ref(&u2),
         );
 
         let provider = CursorCliProvider::with_data_dir(chats_dir.clone());

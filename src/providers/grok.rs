@@ -568,7 +568,7 @@ mod tests {
         let mut hidden = chunk("user_message_chunk", "hidden", 1);
         hidden["params"]["_meta"] = json!({"promptId":"task-completed-job"});
         hidden["params"]["update"]["_meta"]["modelId"] = json!("new-model");
-        let events = vec![
+        let events = [
             chunk("user_message_chunk", "first", 0),
             chunk("agent_message_chunk", "old", 0),
             chunk("user_message_chunk", "abandoned", 1),

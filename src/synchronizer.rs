@@ -619,8 +619,7 @@ Second message
         .sync_selected_paths(vec![session_path.clone()], false, None, None)
         .await
         .pop()
-        .unwrap()
-        .1;
+        .unwrap();
 
         let markdown_path = tokio::fs::read_dir(&history_dir)
             .await

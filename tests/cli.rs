@@ -87,9 +87,15 @@ fn help_and_version_succeed() {
 fn command_errors_return_usage_exit_code() {
     let current_dir = tempfile::tempdir().unwrap();
 
-    for args in [&["pull", "--provider", "invalid_provider"][..]] {
-        assert_eq!(run_waylog(current_dir.path(), args).status.code(), Some(64));
-    }
+    assert_eq!(
+        run_waylog(
+            current_dir.path(),
+            &["pull", "--provider", "invalid_provider"],
+        )
+        .status
+        .code(),
+        Some(64)
+    );
 }
 
 #[test]

@@ -6,7 +6,6 @@ authors = ["WayLog Contributors"]
 description = "Save AI conversations as local Markdown files."
 license = "Apache-2.0"
 repository = "https://github.com/soaringk/waylog-cli"
-homepage = "https://github.com/soaringk/waylog-cli"
 build = "build.rs"
 
 [[bin]]

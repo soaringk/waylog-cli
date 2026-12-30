@@ -465,7 +465,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sessiondir = dir.path().join("project/session-id");
         std::fs::create_dir_all(&sessiondir).unwrap();
-        let events = vec![
+        let events = [
             json!({"type":"session","id":"own","cwd":"/project","createdAt":1}),
             json!({"type":"system/message","time":1,"data":{"message":{"content":[{"type":"text","text":"Internal system prompt"}]}}}),
             json!({"type":"developer/message","time":1,"data":{"message":{"content":[{"type":"text","text":"Internal developer prompt"}]}}}),
@@ -500,7 +500,7 @@ mod tests {
     async fn replacement_replays_surface_range_including_non_dialogue_bounds() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("session.jsonl");
-        let events = vec![
+        let events = [
             json!({"type":"session","id":"id"}),
             json!({"type":"request/header","seq":0,"data":{"header":{"config":{"provider":"deepseek","model":"v4"}}}}),
             json!({"type":"user/message","seq":1,"data":{"content":[{"type":"text","text":"old"}]}}),
@@ -531,7 +531,7 @@ mod tests {
 
         // Consecutive replacements must not wipe records whose seq lies outside the target range.
         let chained = dir.path().join("chained.jsonl");
-        let chained_events = vec![
+        let chained_events = [
             json!({"type":"session","id":"chained"}),
             json!({"type":"user/message","seq":1,"data":{"content":[{"type":"text","text":"m1"}]}}),
             json!({"type":"user/message","seq":2,"data":{"content":[{"type":"text","text":"m2"}]}}),
