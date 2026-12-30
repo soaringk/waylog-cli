@@ -2,6 +2,12 @@
 
 User-facing features and critical fixes are documented here from version 0.3.0 onward.
 
+## [0.6.3] - 2026-12-30
+
+### Added
+
+- Antigravity (`antigravity` / `antigravity-cli`): automatically discover Orca-managed session pools under `<app-data-dir>/orca/agy-sessions/<hash>/` alongside `~/.gemini/antigravity-cli/`, applying per-pool `conversation_summaries.db` subagent filtering, deduplicating conversations by ID (preferring the newest transcript), and preferring a real workspace path over `orca/chat-scratch` when multiple workspace URIs are recorded.
+
 ## [0.6.2] - 2026-12-30
 
 ### Added
@@ -145,6 +151,7 @@ This release changes the export layout. Sessions whose message count changes are
 [0.3.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.1
 [0.3.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.0
 
+[0.6.3]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.3
 [0.6.2]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.2
 [0.6.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.1
 [0.6.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.0
