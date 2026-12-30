@@ -158,7 +158,7 @@ Gemini 支持 JSON 快照与 JSONL 日志，同一会话同时存在时优先使
 
 JSONL 解析器按字节流读取，遇到孤立损坏行或未写完的尾行（含 EOF 截断的多字节 UTF-8）时记录警告并跳过，保留其余有效记录；如果整个文件没有任何有效记录且存在解析错误，则该会话导出失败并保留原导出文件。拉取过程会比对消息数量相同的导出内容，正文和元数据变化会触发更新，未变化的导出保持不动，除非传入 `--force`。已有会话经 rewind 清空后，导出会更新为空，不保留过期回答；其他文件不受影响。
 
-Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，并默认跳过 `conversation_summaries.db` 中标记的子 Agent 会话（传入 `--include-subagents` 可纳入）；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、`cache/last_conversations.json` 或 `conversation_summaries.db` 读取，项目映射缺失或不可读均不会阻止正文导出。`PLANNER_RESPONSE` 中记录的原生 `model` 与 token 用量会一并保留，开启 `--include-tool-calls` 时会将工具调用与其后续 `GENERIC` 执行结果及错误状态按序配对导出。
+Antigravity 的三个产品目录分别是 `~/.gemini/antigravity-cli/`（以及 Orca 管理的 `<app-data-dir>/orca/agy-sessions/<hash>/` 会话池）、`~/.gemini/antigravity/` 和 `~/.gemini/antigravity-ide/`。它们按应用范围发现会话，跨目录按会话 ID 去重（保留最新 transcript），并默认跳过各自 `conversation_summaries.db` 中标记的子 Agent 会话（传入 `--include-subagents` 可纳入）；未记录项目路径时保持为空。项目路径依次从 CLI 的 `history.jsonl`、`cache/last_conversations.json` 或 `conversation_summaries.db` 读取（多工作区 URI 时优先选择非 `orca/chat-scratch` 的真实项目路径），项目映射缺失或不可读均不会阻止正文导出。`PLANNER_RESPONSE` 中记录的原生 `model` 与 token 用量会一并保留，开启 `--include-tool-calls` 时会将工具调用与其后续 `GENERIC` 执行结果及错误状态按序配对导出。
 
 收集 Antigravity 历史时，需保留产品目录下的 `brain/<session-id>/.system_generated/logs/transcript[_full].jsonl` 结构。需要项目路径时，同时保留与 `brain/` 同级的 `history.jsonl` 或缓存。无法确定身份的散落 transcript 会报错；元数据只从所提供的目录树读取。
 

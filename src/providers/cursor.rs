@@ -25,17 +25,7 @@ impl CursorProvider {
     }
 
     fn database_path(&self) -> Result<PathBuf> {
-        #[cfg(target_os = "macos")]
-        let directory = path::home_dir()?.join("Library/Application Support");
-        #[cfg(target_os = "windows")]
-        let directory = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or(path::home_dir()?.join("AppData/Roaming"));
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let directory = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or(path::home_dir()?.join(".config"));
-        Ok(directory.join("Cursor/User/globalStorage/state.vscdb"))
+        Ok(path::app_data_dir()?.join("Cursor/User/globalStorage/state.vscdb"))
     }
 }
 

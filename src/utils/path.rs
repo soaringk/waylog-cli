@@ -14,6 +14,30 @@ pub fn get_ai_data_dir(tool_name: &str) -> Result<PathBuf> {
     Ok(home_dir()?.join(format!(".{tool_name}")))
 }
 
+/// Platform application data/config directory used by Electron apps
+/// (`~/Library/Application Support` on macOS, `%APPDATA%` on Windows,
+/// `$XDG_CONFIG_HOME` or `~/.config` on Linux).
+pub fn app_data_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(home_dir()?.join("Library/Application Support"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(appdata));
+        }
+        Ok(home_dir()?.join("AppData/Roaming"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg));
+        }
+        Ok(home_dir()?.join(".config"))
+    }
+}
+
 /// Encode a path for Claude Code (replace all non-alphanumeric chars with -)
 /// Unix: /Users/name/project -> -Users-name-project
 /// Windows: C:\Users\name\project -> C--Users-name-project

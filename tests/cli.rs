@@ -2088,3 +2088,93 @@ fn include_subagents_flag_applies_to_opencode_and_gemini() {
         );
     }
 }
+
+#[test]
+fn antigravity_all_pull_discovers_orca_agy_sessions_without_leaking_to_antigravity_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let workdir = dir.path().join("workdir");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    #[cfg(target_os = "macos")]
+    let app_data = fake_home.join("Library/Application Support");
+    #[cfg(target_os = "windows")]
+    let app_data = fake_home.join("AppData/Roaming");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let app_data = fake_home.join(".config");
+
+    let pool = app_data.join("orca/agy-sessions/9d97d24b");
+    let logs = pool.join("brain/orca-cli-session/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        concat!(
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-30T01:00:00Z","content":"hello from orca"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","created_at":"2026-12-30T01:00:01Z","content":"orca reply"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let run_isolated = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylog"))
+            .args(args)
+            .current_dir(&workdir)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("XDG_CONFIG_HOME", &app_data)
+            .env("APPDATA", &app_data)
+            .output()
+            .expect("waylog should run")
+    };
+
+    let out_agy = dir.path().join("out-agy");
+    let agy = run_isolated(&[
+        "pull",
+        "--provider",
+        "antigravity",
+        "--all",
+        "--format",
+        "json",
+        "--output-dir",
+        out_agy.to_str().unwrap(),
+    ]);
+    assert!(
+        agy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agy.stderr)
+    );
+    let agy_files: Vec<_> = std::fs::read_dir(&out_agy)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(agy_files.len(), 1);
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&agy_files[0]).unwrap()).unwrap();
+    assert_eq!(doc["provider"], "antigravity");
+    assert_eq!(doc["session_id"], "orca-cli-session");
+    assert_eq!(doc["turns"][0]["content"], "hello from orca");
+
+    let out_agy2 = dir.path().join("out-agy2");
+    let agy2 = run_isolated(&[
+        "pull",
+        "--provider",
+        "antigravity-2",
+        "--all",
+        "--format",
+        "json",
+        "--output-dir",
+        out_agy2.to_str().unwrap(),
+    ]);
+    assert!(
+        agy2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agy2.stderr)
+    );
+    let agy2_count = std::fs::read_dir(&out_agy2)
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    assert_eq!(agy2_count, 0);
+}

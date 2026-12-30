@@ -13,7 +13,7 @@ use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 pub struct AntigravityProvider {
-    data_dir: Option<PathBuf>,
+    data_dirs: Option<Vec<PathBuf>>,
     name: &'static str,
     directory: &'static str,
     include_subagents: bool,
@@ -26,7 +26,7 @@ impl AntigravityProvider {
 
     pub fn for_surface(name: &'static str, directory: &'static str) -> Self {
         Self {
-            data_dir: None,
+            data_dirs: None,
             name,
             directory,
             include_subagents: false,
@@ -40,19 +40,32 @@ impl AntigravityProvider {
 
     #[cfg(test)]
     fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self::with_data_dirs(vec![data_dir])
+    }
+
+    #[cfg(test)]
+    fn with_data_dirs(data_dirs: Vec<PathBuf>) -> Self {
         Self {
-            data_dir: Some(data_dir),
+            data_dirs: Some(data_dirs),
             name: "antigravity",
             directory: "antigravity-cli",
             include_subagents: false,
         }
     }
 
-    fn data_dir(&self) -> Result<PathBuf> {
-        Ok(self
-            .data_dir
-            .clone()
-            .unwrap_or(path::home_dir()?.join(".gemini").join(self.directory)))
+    fn data_dirs(&self) -> Result<Vec<PathBuf>> {
+        if let Some(data_dirs) = &self.data_dirs {
+            return Ok(data_dirs.clone());
+        }
+        let mut dirs = vec![path::home_dir()?.join(".gemini").join(self.directory)];
+        if self.name == "antigravity" {
+            if let Ok(app_data) = path::app_data_dir() {
+                dirs.extend(orca_agy_session_dirs(
+                    &app_data.join("orca").join("agy-sessions"),
+                ));
+            }
+        }
+        Ok(dirs)
     }
 }
 
@@ -67,61 +80,116 @@ impl Provider for AntigravityProvider {
     }
 
     async fn find_session(&self, _: &Path, session_id: &str) -> Result<Option<PathBuf>> {
-        let data_dir = self.data_dir()?;
-        if !data_dir.exists() {
-            return Ok(None);
-        }
-        if !self.include_subagents
-            && Self::subagent_conversation_ids(&data_dir).contains(session_id)
-        {
-            return Ok(None);
-        }
-        Ok(self.transcript_path_for_conversation(session_id).await)
-    }
-
-    async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
-        let data_dir = self.data_dir()?;
-        if !data_dir.exists() {
-            return Ok(Vec::new());
-        }
-
-        let _ = project_path;
-        let subagents = if self.include_subagents {
-            HashSet::new()
-        } else {
-            Self::subagent_conversation_ids(&data_dir)
-        };
-        let mut conversation_ids = HashSet::new();
-        let brain = data_dir.join("brain");
-        if brain.is_dir() {
-            let mut entries = fs::read_dir(brain).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                if entry.file_type().await?.is_dir() {
-                    let id = entry.file_name().to_string_lossy().into_owned();
-                    if !subagents.contains(&id) {
-                        conversation_ids.insert(id);
-                    }
-                }
+        let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+        for data_dir in self.data_dirs()? {
+            if !data_dir.is_dir() {
+                continue;
             }
-        }
-        let mut candidates = Vec::new();
-
-        for conversation_id in conversation_ids {
-            let Some(transcript_path) = self
-                .transcript_path_for_conversation(&conversation_id)
-                .await
+            let Some(transcript_path) =
+                Self::transcript_path_for_conversation(&data_dir, session_id)
             else {
                 continue;
             };
+            if !self.include_subagents
+                && Self::subagent_conversation_ids(&data_dir).contains(session_id)
+            {
+                continue;
+            }
+            let Ok(modified) = fs::metadata(&transcript_path)
+                .await
+                .and_then(|metadata| metadata.modified())
+            else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(_, existing)| modified > *existing)
+            {
+                best = Some((transcript_path, modified));
+            }
+        }
+        Ok(best.map(|(path, _)| path))
+    }
 
-            if let Ok(metadata) = fs::metadata(&transcript_path).await {
-                if let Ok(modified) = metadata.modified() {
-                    candidates.push((transcript_path, modified));
+    async fn get_all_sessions(&self, project_path: &Path) -> Result<Vec<PathBuf>> {
+        let _ = project_path;
+        let mut by_id: HashMap<String, (PathBuf, std::time::SystemTime)> = HashMap::new();
+
+        for data_dir in self.data_dirs()? {
+            let brain = data_dir.join("brain");
+            if !brain.is_dir() {
+                continue;
+            }
+            let subagents = if self.include_subagents {
+                HashSet::new()
+            } else {
+                Self::subagent_conversation_ids(&data_dir)
+            };
+
+            let mut entries = match fs::read_dir(&brain).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %brain.display(),
+                        "Skipping unreadable Antigravity brain directory"
+                    );
+                    continue;
+                }
+            };
+            loop {
+                let entry = match entries.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            path = %brain.display(),
+                            "Skipping unreadable Antigravity brain entry"
+                        );
+                        break;
+                    }
+                };
+                let is_dir = match entry.file_type().await {
+                    Ok(file_type) => file_type.is_dir(),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            path = %entry.path().display(),
+                            "Skipping unreadable Antigravity brain entry"
+                        );
+                        continue;
+                    }
+                };
+                if !is_dir {
+                    continue;
+                }
+                let conversation_id = entry.file_name().to_string_lossy().into_owned();
+                if subagents.contains(&conversation_id) {
+                    continue;
+                }
+                let Some(transcript_path) =
+                    Self::transcript_path_for_conversation(&data_dir, &conversation_id)
+                else {
+                    continue;
+                };
+                let Ok(modified) = fs::metadata(&transcript_path)
+                    .await
+                    .and_then(|metadata| metadata.modified())
+                else {
+                    continue;
+                };
+                let replace = by_id
+                    .get(&conversation_id)
+                    .is_none_or(|(_, existing)| modified > *existing);
+                if replace {
+                    by_id.insert(conversation_id, (transcript_path, modified));
                 }
             }
         }
 
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
+        let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = by_id.into_values().collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         Ok(candidates.into_iter().map(|(p, _)| p).collect())
     }
 
@@ -204,7 +272,8 @@ impl Provider for AntigravityProvider {
     }
 
     fn has_history(&self) -> bool {
-        self.data_dir().map(|d| d.exists()).unwrap_or(false)
+        self.data_dirs()
+            .is_ok_and(|dirs| dirs.iter().any(|dir| dir.exists()))
     }
 }
 
@@ -416,10 +485,8 @@ impl AntigravityProvider {
         Ok(None)
     }
 
-    async fn transcript_path_for_conversation(&self, conversation_id: &str) -> Option<PathBuf> {
-        let log_dir = self
-            .data_dir()
-            .ok()?
+    fn transcript_path_for_conversation(data_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+        let log_dir = data_dir
             .join("brain")
             .join(conversation_id)
             .join(".system_generated")
@@ -433,6 +500,19 @@ impl AntigravityProvider {
         let transcript = log_dir.join("transcript.jsonl");
         transcript.exists().then_some(transcript)
     }
+}
+
+fn orca_agy_session_dirs(sessions_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(sessions_root) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 fn subagent_summary_predicates(columns: &HashSet<String>) -> Vec<&'static str> {
@@ -459,15 +539,35 @@ fn parse_workspace_uris(raw: &str) -> Option<PathBuf> {
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         return match value {
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .find_map(workspace_uri_to_path),
+            Value::Array(items) => select_preferred_workspace(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(workspace_uri_to_path),
+            ),
             Value::String(uri) => workspace_uri_to_path(&uri),
             _ => None,
         };
     }
     workspace_uri_to_path(trimmed)
+}
+
+fn select_preferred_workspace(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut fallback = None;
+    for path in paths {
+        if !is_orca_chat_scratch_path(&path) {
+            return Some(path);
+        }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
+    }
+    fallback
+}
+
+fn is_orca_chat_scratch_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    normalized.contains("/orca/chat-scratch/") || normalized.ends_with("/orca/chat-scratch")
 }
 
 fn workspace_uri_to_path(raw: &str) -> Option<PathBuf> {
@@ -556,20 +656,15 @@ struct HistoryEntry {
     conversation_id: Option<String>,
 }
 
-/// Extract the first workspace URI from `CascadeTrajectorySummary` protobuf field 9
+/// Extract the preferred workspace URI from `CascadeTrajectorySummary` protobuf field 9
 /// (repeated workspace message whose field 1 holds the URI string).
 fn workspace_path_from_raw_summary_proto(buf: &[u8]) -> Option<PathBuf> {
-    for nested in protobuf_bytes_fields(buf, 9)? {
-        for uri_bytes in protobuf_bytes_fields(nested, 1).unwrap_or_default() {
-            if let Some(path) = std::str::from_utf8(uri_bytes)
-                .ok()
-                .and_then(workspace_uri_to_path)
-            {
-                return Some(path);
-            }
-        }
-    }
-    None
+    let paths = protobuf_bytes_fields(buf, 9)?
+        .into_iter()
+        .flat_map(|nested| protobuf_bytes_fields(nested, 1).unwrap_or_default())
+        .filter_map(|uri_bytes| std::str::from_utf8(uri_bytes).ok())
+        .filter_map(workspace_uri_to_path);
+    select_preferred_workspace(paths)
 }
 
 #[derive(Debug, Deserialize)]
@@ -767,7 +862,7 @@ mod tests {
             let full = logs.join("transcript_full.jsonl");
             fs::write(&full, "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":\"request  \"}\n").await.unwrap();
             let provider = AntigravityProvider {
-                data_dir: Some(dir.path().to_path_buf()),
+                data_dirs: Some(vec![dir.path().to_path_buf()]),
                 name,
                 directory: surface,
                 include_subagents: false,
@@ -1189,6 +1284,204 @@ mod tests {
             None
         );
         assert_eq!(parse_workspace_uris("[]"), None);
+
+        // Prefer a real project workspace over Orca's chat-scratch dir regardless of array order,
+        // while falling back to chat-scratch when it is the only workspace.
+        assert_eq!(
+            parse_workspace_uris(
+                r#"["file:///Users/cody/Library/Application%20Support/orca/chat-scratch/abc123","file:///Users/cody/orca/workspaces/looper"]"#
+            ),
+            Some(PathBuf::from("/Users/cody/orca/workspaces/looper"))
+        );
+        assert_eq!(
+            parse_workspace_uris(
+                r#"["file:///Users/cody/orca/workspaces/looper","file:///Users/cody/Library/Application%20Support/orca/chat-scratch/abc123"]"#
+            ),
+            Some(PathBuf::from("/Users/cody/orca/workspaces/looper"))
+        );
+        assert_eq!(
+            parse_workspace_uris(
+                r#"["file:///Users/cody/Library/Application%20Support/orca/chat-scratch/abc123"]"#
+            ),
+            Some(PathBuf::from(
+                "/Users/cody/Library/Application Support/orca/chat-scratch/abc123"
+            ))
+        );
+        assert_eq!(
+            parse_workspace_uris(
+                r#"["file:///C%3A/Users/cody/AppData/Roaming/orca/chat-scratch/abc123","file:///C%3A/Users/cody/repo"]"#
+            ),
+            Some(PathBuf::from("C:/Users/cody/repo"))
+        );
+    }
+
+    #[tokio::test]
+    async fn discovers_orca_agy_session_pools_filters_subagents_per_pool_deduplicates_and_resolves_workspaces(
+    ) {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let temp_dir = TempDir::new().unwrap();
+        let primary = temp_dir.path().join("gemini-antigravity-cli");
+        let orca_root = temp_dir.path().join("orca/agy-sessions");
+        let pool_a = orca_root.join("aaaa1111");
+        let pool_b = orca_root.join("bbbb2222");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&pool_a).unwrap();
+        std::fs::create_dir_all(&pool_b).unwrap();
+        std::fs::write(orca_root.join(".DS_Store"), b"ignore").unwrap();
+
+        assert_eq!(
+            orca_agy_session_dirs(&orca_root),
+            vec![pool_a.clone(), pool_b.clone()]
+        );
+
+        let write_transcript = |root: &Path, id: &str, text: &str, mtime_secs: u64| -> PathBuf {
+            let logs = root.join("brain").join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript_full.jsonl");
+            let file = std::fs::File::create(&path).unwrap();
+            std::io::Write::write_all(
+                &mut &file,
+                format!(r#"{{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"{text}"}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime_secs))
+                .unwrap();
+            path
+        };
+
+        let primary_only = write_transcript(&primary, "primary-1", "from primary", 1_700_000_010);
+        let _dup_older = write_transcript(&primary, "shared-id", "older copy", 1_700_000_020);
+        let orca_top = write_transcript(&pool_a, "orca-top", "from orca a", 1_700_000_030);
+        let orca_sub = write_transcript(&pool_a, "orca-sub", "subagent work", 1_700_000_035);
+        let orca_scratch = write_transcript(&pool_b, "orca-scratch", "scratch chat", 1_700_000_040);
+        let dup_newer = write_transcript(&pool_b, "shared-id", "newer copy", 1_700_000_050);
+
+        let conn_a = Connection::open(pool_a.join("conversation_summaries.db")).unwrap();
+        conn_a
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    workspace_uris TEXT,
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    non_top_level NUMERIC NOT NULL DEFAULT 0
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'orca-top',
+                    '[\"file:///Users/cody/Library/Application%20Support/orca/chat-scratch/aaaa1111\",\"file:///Users/cody/orca/workspaces/looper\"]',
+                    '',
+                    0
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'orca-sub',
+                    '[\"file:///Users/cody/orca/workspaces/looper\"]',
+                    'orca-top',
+                    1
+                );",
+            )
+            .unwrap();
+        drop(conn_a);
+
+        let conn_b = Connection::open(pool_b.join("conversation_summaries.db")).unwrap();
+        conn_b
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    workspace_uris TEXT
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'orca-scratch',
+                    '[\"file:///Users/cody/Library/Application%20Support/orca/chat-scratch/bbbb2222\"]'
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'shared-id',
+                    '[\"file:///Users/cody/orca/workspaces/weever\"]'
+                );",
+            )
+            .unwrap();
+        drop(conn_b);
+
+        let mut dirs = vec![primary.clone()];
+        dirs.extend(orca_agy_session_dirs(&orca_root));
+        let provider = AntigravityProvider::with_data_dirs(dirs.clone());
+        assert!(provider.has_history());
+
+        // Discovery returns all top-level conversations across primary + Orca pools,
+        // skips pool-local subagents, deduplicates shared-id by newest mtime, newest first.
+        let discovered = provider.get_all_local_sessions().await.unwrap();
+        assert_eq!(
+            discovered,
+            vec![
+                dup_newer.clone(),
+                orca_scratch.clone(),
+                orca_top.clone(),
+                primary_only.clone(),
+            ]
+        );
+
+        // find_session matches deduplication and subagent filtering across pools.
+        assert_eq!(
+            provider
+                .find_session(Path::new("/unused"), "shared-id")
+                .await
+                .unwrap(),
+            Some(dup_newer.clone())
+        );
+        assert_eq!(
+            provider
+                .find_session(Path::new("/unused"), "orca-top")
+                .await
+                .unwrap(),
+            Some(orca_top.clone())
+        );
+        assert_eq!(
+            provider
+                .find_session(Path::new("/unused"), "orca-sub")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // --include-subagents opts into Orca pool subagents too.
+        let with_subagents = AntigravityProvider::with_data_dirs(dirs).with_include_subagents(true);
+        assert_eq!(
+            with_subagents
+                .find_session(Path::new("/unused"), "orca-sub")
+                .await
+                .unwrap(),
+            Some(orca_sub.clone())
+        );
+        assert!(with_subagents
+            .get_all_local_sessions()
+            .await
+            .unwrap()
+            .contains(&orca_sub));
+
+        // Project path resolves from each pool's own DB and prefers non-scratch workspace.
+        let top_session = provider.parse_session(&orca_top).await.unwrap();
+        assert_eq!(
+            top_session.project_path,
+            PathBuf::from("/Users/cody/orca/workspaces/looper")
+        );
+        let scratch_session = provider.parse_session(&orca_scratch).await.unwrap();
+        assert_eq!(
+            scratch_session.project_path,
+            PathBuf::from("/Users/cody/Library/Application Support/orca/chat-scratch/bbbb2222")
+        );
+        let shared_session = provider.parse_session(&dup_newer).await.unwrap();
+        assert_eq!(shared_session.messages[0].content, "newer copy");
+        assert_eq!(
+            shared_session.project_path,
+            PathBuf::from("/Users/cody/orca/workspaces/weever")
+        );
+
+        // has_history() stays true when primary dir is missing but an Orca pool dir exists.
+        let orca_only = AntigravityProvider::with_data_dirs(vec![
+            temp_dir.path().join("missing-primary"),
+            pool_a,
+        ]);
+        assert!(orca_only.has_history());
     }
 
     #[tokio::test]
@@ -1221,12 +1514,19 @@ mod tests {
         let proto_tx = make_transcript("from-proto");
         let fts_tx = make_transcript("from-fts");
 
-        // Build CascadeTrajectorySummary field 9 -> nested message field 1 = "file:///Users/cody/proto-repo"
-        let uri_bytes = b"file:///Users/cody/proto-repo";
-        let mut ws_msg = vec![(1 << 3) | 2, uri_bytes.len() as u8];
-        ws_msg.extend_from_slice(uri_bytes);
-        let mut raw_summary = vec![(9 << 3) | 2, ws_msg.len() as u8];
-        raw_summary.extend_from_slice(&ws_msg);
+        // Build CascadeTrajectorySummary field 9 -> repeated workspace messages:
+        // prepend an Orca chat-scratch URI before the real workspace to verify preference.
+        let mut raw_summary = Vec::new();
+        for uri_bytes in [
+            &b"file:///Users/cody/Library/Application%20Support/orca/chat-scratch/pool1"[..],
+            &b"file:///Users/cody/proto-repo"[..],
+        ] {
+            let mut ws_msg = vec![(1 << 3) | 2, uri_bytes.len() as u8];
+            ws_msg.extend_from_slice(uri_bytes);
+            raw_summary.push((9 << 3) | 2);
+            raw_summary.push(ws_msg.len() as u8);
+            raw_summary.extend_from_slice(&ws_msg);
+        }
 
         let db_path = data_dir.join("conversation_summaries.db");
         let conn = Connection::open(&db_path).unwrap();
