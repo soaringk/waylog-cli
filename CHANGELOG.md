@@ -2,6 +2,17 @@
 
 User-facing features and critical fixes are documented here from version 0.3.0 onward.
 
+## [0.7.0] - 2026-12-30
+
+### Changed
+
+- **Breaking**: unified Antigravity into a single `antigravity` provider (`antigravity-cli` alias retained) covering `~/.gemini/antigravity-cli/` (`agy` CLI), `~/.gemini/antigravity/` (Antigravity 2.0 App), and `<app-data-dir>/orca/agy-sessions/<hash>/`, with cross-root newest-transcript deduplication across local discovery and `--source` directory imports.
+
+### Removed
+
+- **Breaking**: removed legacy `antigravity-2` (`antigravity-2.0`) and `antigravity-ide` provider names (now rejected with exit code `64`).
+- Removed obsolete 1.x Antigravity workspace metadata fallbacks (`history.jsonl`, `cache/last_conversations.json`, and `raw_summary` protobuf decoding); workspace attribution is now read solely from `conversation_summaries.db` (`workspace_uris`, with `conversations_fts` fallback).
+
 ## [0.6.3] - 2026-12-30
 
 ### Added
@@ -151,6 +162,7 @@ This release changes the export layout. Sessions whose message count changes are
 [0.3.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.1
 [0.3.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.3.0
 
+[0.7.0]: https://github.com/soaringk/waylog-cli/releases/tag/v0.7.0
 [0.6.3]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.3
 [0.6.2]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.2
 [0.6.1]: https://github.com/soaringk/waylog-cli/releases/tag/v0.6.1
